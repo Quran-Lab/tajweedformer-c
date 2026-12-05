@@ -199,6 +199,7 @@ static int public_code(int code) {
     case TF__ERR_NOT_AVAILABLE: return TF_ERR_SHARING_UNAVAILABLE;
     case TF__ERR_IO: return TF_ERR_STORAGE_FAILED;
     case TF__ERR_NO_MEMORY: return TF_ERR_ENGINE_FAILED;
+    case TF__ERR_NOT_NOW: return TF_ERR_SESSION_OPEN;
     default: return entry(code) ? code : TF_ERR_ENGINE_FAILED;
   }
 }
@@ -631,6 +632,14 @@ void tf_json_write(TfBuf *b, const TfJson *j) {
 int tf_read_file(const char *path, char **data, size_t *n) {
   FILE *f = fopen(path, "rb");
   if (!f) return -1;
+#ifndef _WIN32
+  /* a folder opens on POSIX, and its size reads as LONG_MAX: only a file is read */
+  struct stat st;
+  if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) {
+    fclose(f);
+    return -1;
+  }
+#endif
   if (fseek(f, 0, SEEK_END)) {
     fclose(f);
     return -1;
@@ -661,7 +670,11 @@ int tf_read_file(const char *path, char **data, size_t *n) {
  * then a replace retried a few times (5, 10, 15, 20, 25 ms): on Windows another handle on the target (a reader,
  * an antivirus scan) makes MoveFileEx fail with a sharing violation for a moment */
 static volatile long g_tmp_seq;
-int tf_write_file(const char *path, const void *data, size_t n) {
+static int write_atomic(const char *path, const void *data, size_t n, int sync);
+int tf_write_file(const char *path, const void *data, size_t n) { return write_atomic(path, data, n, 0); }
+/* 4.1.0: the same, the bytes on the disk (fsync, _commit) before the rename: a file the store must not lose */
+int tf_write_file_sync(const char *path, const void *data, size_t n) { return write_atomic(path, data, n, 1); }
+static int write_atomic(const char *path, const void *data, size_t n, int sync) {
   const size_t L = strlen(path);
   char *tmp = (char *)malloc(L + 48);
   if (!tmp) return -1;
@@ -677,7 +690,14 @@ int tf_write_file(const char *path, const void *data, size_t n) {
     free(tmp);
     return -1;
   }
-  const int ok = fwrite(data, 1, n, f) == n;
+  int ok = fwrite(data, 1, n, f) == n;
+  if (ok && sync) {
+#ifdef _WIN32
+    ok = fflush(f) == 0 && _commit(_fileno(f)) == 0;
+#else
+    ok = fflush(f) == 0 && fdatasync(fileno(f)) == 0; /* POSIX.1b: declared under this file's _POSIX_C_SOURCE */
+#endif
+  }
   const int closed = fclose(f) == 0;
   if (!ok || !closed) {
     remove(tmp);
@@ -827,8 +847,41 @@ static long long file_bytes(const char *path) {
 #endif
 }
 
-/* walks a tree (at most 4096 entries a folder): sums the files' bytes and, with `rm`, removes everything */
+/* a symbolic link, or on Windows a reparse point whose tag is a name surrogate (IsReparseTagNameSurrogate: it names another
+ * file or folder: a symbolic link, a mount point or junction, WSL's symbolic link): never followed. Any other tag
+ * (OneDrive's Files-On-Demand, deduplication, a filter's own) is a file or a folder like any other. A reparse point whose
+ * tag cannot be read stays a link: never followed */
+static int is_link(const char *path) {
+#ifdef _WIN32
+  const DWORD a = GetFileAttributesA(path);
+  if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+  WIN32_FIND_DATAA fd;
+  const HANDLE h = FindFirstFileA(path, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 1;
+  FindClose(h);
+  if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+  return IsReparseTagNameSurrogate(fd.dwReserved0) != 0;
+#else
+  struct stat st;
+  return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+static void remove_link(const char *path) {
+#ifdef _WIN32
+  const DWORD a = GetFileAttributesA(path);
+  if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) RemoveDirectoryA(path); /* the link alone, not its target */
+  else DeleteFileA(path);
+#else
+  unlink(path);
+#endif
+}
+/* walks a tree (at most 4096 entries a folder): sums the files' bytes and, with `rm`, removes everything. A link is no
+ * part of the tree: it is removed itself (with `rm`), and what it points at is neither counted nor touched */
 static long long walk(const char *path, int rm, int depth) {
+  if (is_link(path)) {
+    if (rm) remove_link(path);
+    return 0;
+  }
   if (!is_dir(path)) {
     const long long n = file_bytes(path);
     if (rm) remove(path);
@@ -855,9 +908,17 @@ static long long walk(const char *path, int rm, int depth) {
   return total;
 }
 long long tf__dir_bytes(const char *path) { return path && (is_dir(path) || tf_file_exists(path)) ? walk(path, 0, 0) : 0; }
+/* a folder, only when it is empty (else nothing happens): 0 when it went */
+int tf__remove_empty_dir(const char *path) {
+#ifdef _WIN32
+  return path && RemoveDirectoryA(path) ? 0 : -1;
+#else
+  return path && rmdir(path) == 0 ? 0 : -1;
+#endif
+}
 int tf__remove_tree(const char *path) {
   if (!path || !*path) return -1;
-  if (is_dir(path) || tf_file_exists(path)) walk(path, 1, 0);
+  if (is_link(path) || is_dir(path) || tf_file_exists(path)) walk(path, 1, 0);
   return is_dir(path) || tf_file_exists(path) ? -1 : 0;
 }
 long long tf__free_bytes(const char *path) {

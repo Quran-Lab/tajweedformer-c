@@ -42,17 +42,21 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 set(TF_SOURCES src/tf/tf_util.c src/tf/tf_crypto.c src/tf/tf_model.c src/tf/tf_heads.c src/tf/tf_session.c src/tf/tf_speech.c
-    src/tf/tf_decode.c src/tf/tf_topk.c src/tf/tf_rank.c src/tf/tf_reference.c src/tf/tf_http.c src/tf/tf_download.c src/tf/tf_store.c
+    src/tf/tf_decode.c src/tf/tf_topk.c src/tf/tf_rank.c src/tf/tf_reference.c src/tf/tf_http.c src/tf/tf_download.c src/tf/tf_store.c src/tf/tf_update.c
     src/tf/tf_client.c src/tf/tf_api.c src/tf/tf_sharing.c src/tf/tf_copy_deck.c src/tf/tf_ogg.c src/tf/tf_devicekey.c
     src/tf/tf_inflate.c src/tf/tf_share.c src/tf/tf_share_audio.c src/tf/tf_ikey.c src/tf/tf_platform.c src/tf/tf_lease.c
     src/tf/tf_recited.c src/tf/tf_learner.c src/tf/tf_flac.c src/tf/tf_share_ask.c src/tf/tf_report.c src/tf/tf_endpoints.c
-    src/tf/tf_qos.c)
+    src/tf/tf_qos.c src/tf/tf_split.c
+    # 4.1.0: the engine's open reader of the reference data, vendored from
+    # tajweedformer-sdk 8815042 (src/reader: reference.c and zf_tajweed.h, API version 5); ZF_TAJWEED_API is empty there,
+    # so none of its names is exported
+    src/reader/reference.c)
 # libopus for the shared-session upload (cmake/opus.cmake: the pinned 1.6.1 release, float, plain C)
 include(cmake/opus.cmake)
 set(TF_WARN -O2 -Wall -Wextra -Wvla)
 function(tf_library name kind)
   add_library(${name} ${kind} ${TF_SOURCES})
-  target_include_directories(${name} PUBLIC include PRIVATE src/tf)
+  target_include_directories(${name} PUBLIC include PRIVATE src/tf src/reader)
   # no compiler ident, each function in its own section (the unused dropped), no frame-pointer chains: as the Core
   target_compile_options(${name} PRIVATE ${TF_WARN} -fno-ident -ffunction-sections -fdata-sections)
   target_link_libraries(${name} PUBLIC qlcore PRIVATE tf_opus)
@@ -161,10 +165,49 @@ if(WIN32)
 endif()
 add_test(NAME tf_work_clean COMMAND ${CMAKE_COMMAND} -E rm -rf "${TF_WORK}")
 set_tests_properties(tf_work_clean PROPERTIES FIXTURES_SETUP tf_work TIMEOUT 120)
-# 4.0: the install key store, the recited fallback, 17.9's arguments, the JSON parser's leak fix
-foreach(t ikey recited outcome json_leak learner)
+# 4.0: the install key store, the recited fallback, 17.9's arguments, the JSON parser's leak fix; 4.1.0: one ayah search per take
+foreach(t ikey recited outcome json_leak learner one_search)
   add_test(NAME tf40_${t} COMMAND tf40_tests ${t} - "${TF_WORK}/tf40_${t}")
 endforeach()
+# 4.0.5 (plan A2): the API's kept connections and the one opened at the Client's start, on the real HTTP code against a
+# keep-alive stand-in on 127.0.0.1 (test/tf40_conn_tests.inc)
+add_test(NAME tf40_conn COMMAND tf40_tests conn - "${TF_WORK}/tf40_conn")
+set_tests_properties(tf40_conn PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
+# 4.0.5, SPLIT_40.md 35.10: the decide of 35.6 replays vectors/split_40.json (test/data/sdk_4.0.0/split_40.json is the
+# contract's file at b8a4ee4, byte for byte: 25 cases, each event's actions and the memory after)
+add_test(NAME tf40_split COMMAND tf40_tests split "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_split")
+set_tests_properties(tf40_split PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
+# 4.0.5, STEERING_40.md 34.9: steering_40.json (test/data/sdk_4.0.0, the contract's file at b8a4ee4, byte for byte) hosts_send
+# replayed against the telemetry store, and its telemetry bodies through the server's check
+add_test(NAME tf40_hosts_send COMMAND tf40_tests hosts_send "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_hosts_send")
+set_tests_properties(tf40_hosts_send PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 300)
+# 4.0.5, SPLIT_40.md 35.11 and STEERING_40.md 34.4 on the real HTTP code: test/split_standin.py serves two models hosts on
+# 127.0.0.1 with the contract's tools/throttle_server.py (test/data/sdk_4.0.0, the contract's file at b8a4ee4) and runs the
+# test program against them (through the cross-compiling emulator when there is one)
+if(Python3_FOUND)
+  set(_emu "")
+  if(CMAKE_CROSSCOMPILING_EMULATOR)
+    set(_emu ${CMAKE_CROSSCOMPILING_EMULATOR})
+  endif()
+  add_test(NAME tf40_split_net COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/test/split_standin.py"
+           --server "${TF_DATA}/sdk_4.0.0/throttle_server.py" --work "${TF_WORK}/tf40_split_net" --
+           ${_emu} $<TARGET_FILE:tf40_tests> split_net - "${TF_WORK}/tf40_split_net")
+  set_tests_properties(tf40_split_net PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 300)
+endif()
+# 4.0.5, API_40.md section 37: the api field and ready (test/data/sdk_4.0.0/api_40.json is the contract's file at b8a4ee4 and
+# 9fa3085, byte for byte: routes, classes, buckets and sends), and 37.8 items 2 and 3 on the real HTTP code against
+# keep-alive stand-ins on 127.0.0.1
+# 4.1.0, ANALYTICS_40.md 22.7: per-ayah counts (test/data/sdk_4.0.0/per_ayah_40.json is the contract's vectors/per_ayah_40.json at
+# bee56c8, byte for byte: 18 cases, each delta's recited fields)
+add_test(NAME tf40_per_ayah COMMAND tf40_tests per_ayah "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_per_ayah")
+set_tests_properties(tf40_per_ayah PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
+# 4.1.0, UPDATE_41.md 44.10: how a new build's trial ended, through C's classifier (test/data/sdk_4.0.0/update_outcomes_44.json
+# is the contract's vectors/update_outcomes_44.json at bee56c8, byte for byte: 71 cases)
+add_test(NAME tf40_update_outcomes COMMAND tf40_tests update_outcomes "${TF_DATA}/sdk_4.0.0" -)
+set_tests_properties(tf40_update_outcomes PROPERTIES TIMEOUT 60)
+add_test(NAME tf40_api COMMAND tf40_tests api "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_api")
+add_test(NAME tf40_api_net COMMAND tf40_tests api_net - "${TF_WORK}/tf40_api_net")
+set_tests_properties(tf40_api tf40_api_net PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
 # tajweedformer-eval's own parts (no model): edit distance, references, WAV and FLAC (test/data/eval: test/make_eval_flac.py)
 add_test(NAME tf40_eval_units COMMAND tf40_tests eval_units "${TF_DATA}/eval" "${TF_WORK}/tf40_eval_units")
 # error reports (ERRORS_40.md 24): test/data/sdk_4.0.0/errors_40.json is the contract's vectors/errors_40.json at adca6f6,
@@ -181,7 +224,10 @@ if(TF_CONTRACT)
   # earlier vectors are byte for byte those of fba80eb, the commit quranlab-core d128af8 pins.
   # 4.0.1: 564c144, sections 27 (app_version and app_build, tf_client_create2) and 28 (endpoint sets, four hosts a role),
   # and ERRORS_40 24.3's Core status at the model open (vectors/endpoints_40.json, errors_40.json, standby_40.json).
-  set(TF_CONTRACT_COMMIT "564c144" CACHE STRING "the quranlab-contract commit whose sdk_4.0.0 vectors and tools the tests read")
+  # 4.1.0: bee56c8 (release-4.1.0, 1.23.6: 62111d4's vectors, their about texts and the spec text amended, 44.7 item 0 last), with the Core
+  # 4.1.0-c4: spec fix 17's clock in grace.json and clock.json, sections 43 and 44, and sdk_3.0.0/errors.json's
+  # lease_attestation_required.
+  set(TF_CONTRACT_COMMIT "bee56c8" CACHE STRING "the quranlab-contract commit whose sdk_4.0.0 vectors and tools the tests read")
   set(TF_C40 "${CMAKE_BINARY_DIR}/contract-${TF_CONTRACT_COMMIT}/sdk_4.0.0")
   # TF_CONTRACT is a checkout (the files are exported by git at the pinned commit), or a folder that already holds
   # that export (CI: no git access to the contract; tools/ci/contract_export.py writes it with a COMMIT file naming
@@ -270,9 +316,29 @@ if(TF_CONTRACT)
     add_test(NAME tf40_requests COMMAND tf40_tests requests "${TF_WORK}/flow40" "${TF_WORK}/tf40_requests")
     set_tests_properties(tf40_requests PROPERTIES FIXTURES_REQUIRED "tf_work;tf_flow40" TIMEOUT 600)
     # 4.0.2, STEERING_40.md 34.6: per-host download counts (test/data/sdk_4.0.0/steering_40.json is the contract's
-    # vectors/steering_40.json at 9585201, byte for byte)
+    # vectors/steering_40.json at b8a4ee4 since 4.0.5, byte for byte: 34.6 to 34.9.7)
     add_test(NAME tf40_hosts COMMAND tf40_tests hosts "${TF_WORK}/nowait40" "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_hosts")
     set_tests_properties(tf40_hosts PROPERTIES FIXTURES_REQUIRED "tf_work;tf_nowait40" TIMEOUT 600)
+    # 4.1.0, UPDATE_41.md 44.11: an update never stops a working install (the fixture's update b2, make_flow40.py --contexts),
+    # and an install that a take holds back is not now
+    add_test(NAME tf40_update COMMAND tf40_tests update "${TF_WORK}/nowait40" "${TF_WORK}/tf40_update")
+    set_tests_properties(tf40_update PROPERTIES FIXTURES_REQUIRED "tf_work;tf_nowait40" TIMEOUT 600)
+    # 4.1.0, REFERENCE_FULL.md section 43: the reference pack (test/data/sdk_4.0.0/reference_vectors is the contract's
+    # sdk_4.0.0/reference_vectors at bee56c8, byte for byte: 41 records, index.json and table.zfx), fetched from the
+    # stand-in's models hosts and read; with TF_REFERENCE_PACK (the pack's plain table, already on disk) every vector and
+    # all 6,236 records too (43.8 item 6), with no request
+    add_test(NAME tf41_reference COMMAND tf40_tests reference "${TF_WORK}/nowait40" "${TF_DATA}/sdk_4.0.0/reference_vectors" "${TF_WORK}/tf41_reference")
+    set_tests_properties(tf41_reference PROPERTIES FIXTURES_REQUIRED "tf_work;tf_nowait40" TIMEOUT 600)
+    set(TF_REFERENCE_PACK "" CACHE FILEPATH "the reference pack's plain table for tf41_reference_pack")
+    if(TF_REFERENCE_PACK)
+      add_test(NAME tf41_reference_pack COMMAND tf40_tests reference_pack "${TF_WORK}/nowait40" "${TF_REFERENCE_PACK}"
+               "${TF_DATA}/sdk_4.0.0/reference_vectors" "${TF_WORK}/tf41_reference_pack")
+      set_tests_properties(tf41_reference_pack PROPERTIES FIXTURES_REQUIRED "tf_work;tf_nowait40" TIMEOUT 900)
+    endif()
+    # 4.0.5, CONTINUITY_40.md 38: continuity_40.json (test/data/sdk_4.0.0, the contract's file at 9fa3085) and, on the flow
+    # stand-in, a download that survives its process (the resume at the next Client's start) and a lease that never came
+    add_test(NAME tf40_continuity COMMAND tf40_tests continuity "${TF_WORK}/flow40" "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_continuity")
+    set_tests_properties(tf40_continuity PROPERTIES FIXTURES_REQUIRED "tf_work;tf_flow40" TIMEOUT 600)
     # 4.0.2: the objects' lifetimes (a call after an object's end), the one Core per storage folder, and the stress of a
     # Client destroyed while its Model and Session are in use
     add_test(NAME tf40_lifetime COMMAND tf40_tests lifetime "${TF_WORK}/nowait40" "${TF_WORK}/tf40_lifetime")
@@ -293,7 +359,7 @@ if(TF_CONTRACT)
   endif()
 endif()
 # Production pins (integration): TF_CORE_PRODUCTION names the folder of the Core release this SDK ships with
-# (core/CORE_RELEASE: 4.0.0-c3, its shipped files' SHA-256). Every test above runs on the TEST release in QLCORE_DIR (the
+# (core/CORE_RELEASE: 4.1.0-c4, its shipped files' SHA-256). Every test above runs on the TEST release in QLCORE_DIR (the
 # contract's public test root); these check the real one: its SHA-256, its version, that it exports every function of
 # core/qlcore.h, and that it refuses a missing Core. Run on a release machine: the production Core is never copied to
 # the CI runner.
@@ -344,7 +410,7 @@ add_test(NAME tf_share_write COMMAND tf_tests share_write "${TF_DATA}/sdk_4.0.0/
 get_property(_all DIRECTORY PROPERTY TESTS)
 list(REMOVE_ITEM _all tf40_production_sha256 tf40_production_pin tf_work_clean tf40_flow tf40_lanes tf40_flow_data tf40_switches tf40_share_moments tf40_share_flac tf40_errors_flow tf40_lease_clock tf40_grace tf40_grace_data tf40_grace_vectors
             tf40_app27 tf40_endpoints tf40_loopback tf40_nowait_data tf40_no_wait tf40_load tf40_requests tf40_hosts tf40_lifetime
-            tf40_open_data tf40_lifetime_open)
+            tf40_open_data tf40_lifetime_open tf40_continuity tf40_update tf41_reference tf41_reference_pack)
 set_tests_properties(${_all} PROPERTIES FIXTURES_REQUIRED tf_work LABELS library TIMEOUT 600)
 if(Python3_FOUND)
   add_test(NAME tf_api_scan COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/api_scan.py")

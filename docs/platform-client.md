@@ -156,6 +156,7 @@ The body is telemetry v2 (`"v": 2`, `day`, `product`, `platform`, `sdk_version`,
 | `report_id` | random per delta, always sent |
 | `launches` | app launches: cold starts and returns from the background |
 | `ayahs`, `surah_ayahs`, `coverage` | REPORTED BY THE APP (3.0.0): the ayahs the app said the learner recited, in all and per surah (`"1"` to `"114"`). No ayah numbers, no order |
+| `ayah_counts`, `ayah_counts_dropped` | MEASURED BY THE SDK (Windows and Linux SDK 4.1.0): how many of the day's measured takes held each ayah (`"<surah>:<ayah>"`, at most 2,000 a delta), and how many ayahs that limit left out. Per app and day; no audio, no text, no user or device id; never for the app's own reports |
 | `rule_checks`, `rule_flags`, `words` | REPORTED BY THE APP (3.0.0): per rule name of the app's own judge, how many were checked and how many of those were flagged; `words` is the count checked under the rule `word` |
 | `reported` | which of the six fields above this body carries, so the dashboard labels them as reported by the app |
 | `share_asked`, `share_yes`, `share_no` | the sharing sheet was shown, the learner chose to share, the learner declined |

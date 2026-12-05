@@ -21,7 +21,7 @@
 #include "tf_thread.h"
 
 /* Quran Lab's manifest and config signing key (raw Ed25519, hex) and its key id (first 8 bytes of its
- * SHA-256), the public half of qlab-cdn's and qlab-api's MANIFEST_SIGNING_KEY, as in every SDK. */
+ * SHA-256), the public half of the key Quran Lab's model hosts and API sign with, as in every SDK. */
 const char *const TF_QURANLAB_KEY_HEX = "fc02fbd906608ebc206a371d8e61c1062ea555778b44b1ac834061043aee4a33";
 
 #define MAX_CONTEXTS 8
@@ -78,6 +78,10 @@ struct TfModel {
   int holders, sessions, app_closed, fetch_off;
   unsigned zs_gen;
   int eng_claims;          /* 4.0.3: calls using the engine now, under the host's lock (tf__model_engine_claim) */
+  int live;                /* 4.1.0: counted among the host's open builds (tf__pm_live) until the close */
+  int install_owed;        /* 4.1.0: the reference data came while a take read the build: installed at the take's end */
+  double owed_next;        /* 4.1.0: an owed install that failed for the moment is not tried again before this (tf__now_s) */
+  int owed_wait;           /* and the wait after its next failure, s (60 doubling to 3600) */
   TfReference ref;
   int has_ref;
   char *info_json;
@@ -726,18 +730,28 @@ void tf__session_detach(TfSession *s);
 
 int tf__model_frees; /* tests: Models freed in this process */
 static void model_free(TfModel *m);
+/* a holder's close of a Model with no Client: 1 while other holders keep it */
+static int holder_drop(TfModel *m) {
+  tf_mutex_lock(&m->link);
+  const int keep = m->holders > 1;
+  if (keep) m->holders--;
+  tf_mutex_unlock(&m->link);
+  return keep;
+}
 void tf_model_close(TfModel *m) {
   if (!m || m->app_closed) return; /* a Model kept for its Sessions was closed already */
   /* a Model the Client gave out more than once stays open until its last holder closes it; once the Client is
-   * destroyed the count is the Model's own (4.0.2: it went with the Client, and a second close freed it twice) */
+   * destroyed the count is the Model's own (4.0.2: it went with the Client, and a second close freed it twice). A close
+   * that waited for the Client while its destroy let the Model go reads the Model's count too (4.0.5: it read the
+   * Model as no longer the Client's and closed it for every holder, AddressSanitizer in tf40_lifetime's stress) */
   TfClient *const client = tf__model_client_hold(m);
   if (client) {
-    if (tf__client_model_release(client, m)) {
+    const int keep = tf__client_model_release(client, m);
+    if (keep > 0 || (keep < 0 && holder_drop(m))) {
       tf__client_unhold(client);
       return;
     }
-  } else if (m->holders > 1) {
-    m->holders--;
+  } else if (holder_drop(m)) {
     return;
   }
   if (client) tf__client_session_close(client); /* 17.8: the Model's close ends the analytics session */
@@ -745,6 +759,8 @@ void tf_model_close(TfModel *m) {
   if (m->open) tf_session_cancel(m->open);
   engine_close(m, 0);
   tf__reference_release(&m->ref);
+  if (m->pm && m->live) tf__pm_live(m->pm, m->build, -1);
+  m->live = 0;
   if (m->pm) tf__pm_release(m->pm);
   m->pm = NULL;
   /* no longer the Client's (its destroy will not detach it); its memory stays while a Session of it lives */
@@ -807,6 +823,7 @@ static char *dup_s(const char *s) {
 
 TfModel *tf__model_open(const char *folder, const TfModelOpen *opt) {
   tf__clear_error();
+  tf__pm_open_status_reset();
   TfModelOpen o;
   memset(&o, 0, sizeof o);
   if (opt) o = *opt;
@@ -885,6 +902,8 @@ TfModel *tf__model_open(const char *folder, const TfModelOpen *opt) {
     goto fail;
   }
   tf__pm_retain(m->pm);
+  tf__pm_live(m->pm, m->build, 1); /* 4.1.0: an update of the folder waits while this build is open (tf_store.c) */
+  m->live = 1;
   /* the calibration: data. Read when the manifest lists it and it is in the folder (then it must be the listed
    * bytes); a folder without it opens and the accessor gives NULL (SPEC section 4). */
   {
@@ -1029,8 +1048,19 @@ static int slot_take(TfModel *m) {
   TfPm *const p = m->pm;
   if (!p) return tf__fail(TF_ERR_STORAGE_FAILED, "no install key store");
   const double until = tf__now_s() + (tf__ui_thread() ? 0 : tf__open_wait_s);
+  /* 4.1.0 (UPDATE_41.md 44.3): an open that comes during a trial's open, warm chunk and close waits for them (local work,
+   * bounded by TF_TRIAL_WAIT_S) */
+  const double trial_until = tf__now_s() + tf__trial_wait_s;
   tf__pm_lock(p);
   for (;;) {
+    if (tf__pm_trial_on(p)) {
+      if (tf__now_s() >= trial_until) {
+        tf__pm_unlock(p);
+        return tf__fail(TF_ERR_SESSION_OPEN, "a new build's trial of this storage folder is still running");
+      }
+      tf__pm_wait(p, 10);
+      continue;
+    }
     TfModel *const h = tf__pm_holder(p);
     if (!h || h == m) break;
     if (!h->eng_claims && !take_open(h)) {
@@ -1047,6 +1077,15 @@ static int slot_take(TfModel *m) {
   tf__pm_set_holder(p, m);
   tf__pm_unlock(p);
   return 0;
+}
+/* 4.1.0: a take of a Model of the folder holds the Core's open model now */
+int tf__model_folder_take(TfPm *p) {
+  if (!p) return 0;
+  tf__pm_lock(p);
+  TfModel *const h = tf__pm_holder(p);
+  const int busy = h && take_open(h);
+  tf__pm_unlock(p);
+  return busy;
 }
 void tf__model_engine_claim(TfModel *m) {
   TfPm *const p = m ? m->pm : NULL;
@@ -1111,9 +1150,94 @@ static int engine_files(TfModel *m, const char *context) {
      * call opens. A request with no answer at all while none of them is here is needs_connection (its cause the
      * request, needs model), as a first install's; part of them here is a download that stopped (download_failed) */
     if (rc == TF_ERR_DOWNLOAD_FAILED && !partly && !strcmp(tf__cause_reason(), "network")) return tf__fail(TF_ERR_NEEDS_CONNECTION, NULL);
+    if (rc == TF__ERR_NOT_NOW) return tf__fail(TF_ERR_SESSION_OPEN, NULL); /* a take of another Model reads them: not now */
     if (rc) return rc;
   }
   return 0;
+}
+
+/* 4.1.0: the reference data whose download came while a take of this build ran (tf_reference_fetch: TF__ERR_NOT_NOW):
+ * its CDN form is here and checked; the Core installs it now that no engine of this Model reads it (the caller closed
+ * the engine, or it was never open). A file still busy (another Model of the build has the Core's open model), or one
+ * that waits for a lease, stays owed; a file the Core refuses goes, and the next fetch downloads it again. Under the
+ * engine's claim. */
+static void install_owed_now(TfModel *m, int force) {
+  if (!m->pm || !__atomic_load_n(&m->install_owed, __ATOMIC_SEQ_CST)) return;
+  if (!force && tf__now_s() < m->owed_next) return; /* 4.1.0: it failed for the moment a while ago: it waits */
+  const TfJson *e = tf__model_role_entry(m, "reference");
+  if (e && tf__model_entry_installed(m, e)) { /* a later fetch installed it */
+    __atomic_store_n(&m->install_owed, 0, __ATOMIC_SEQ_CST);
+    return;
+  }
+  const char *dp = e ? tf_json_str(tf_json_get(tf_json_get(e, "decoded"), "path")) : NULL;
+  const int rc = dp ? tf__pm_install(m->pm, m->dir, m->mbytes, m->mn, dp) : 0;
+  tf__clear_error();
+  /* busy, or a lease the install needs and cannot have now: it stays owed (as install_entry keeps the CDN form), and waits
+   * 60 s, then twice as long at each failure in a row, up to an hour, before it is tried again (nor is an engine closed
+   * for it before then) */
+  if (rc && rc != TF_ERR_CHECKSUM_MISMATCH && rc != TF_ERR_MODEL_INVALID) {
+    m->owed_wait = m->owed_wait ? (m->owed_wait >= 1800 ? 3600 : m->owed_wait * 2) : 60;
+    m->owed_next = tf__now_s() + m->owed_wait;
+    return;
+  }
+  m->owed_wait = 0;
+  m->owed_next = 0;
+  __atomic_store_n(&m->install_owed, 0, __ATOMIC_SEQ_CST);
+  if (dp) {
+    char rel[1100];
+    snprintf(rel, sizeof rel, "cdn/%s.qle", dp);
+    char *cdn = tf_path_join(m->dir, rel);
+    if (cdn) remove(cdn); /* installed (or refused): the CDN form is done with */
+    free(cdn);
+  }
+  TfClient *c = rc ? NULL : tf__model_client_hold(m);
+  if (c) tf__store_owed_done(c, m->build, "reference"); /* 38.3: the owed reference download ended ready */
+  tf__client_unhold(c);
+}
+void tf__model_owe_install(TfModel *m, int owed) {
+  if (m) __atomic_store_n(&m->install_owed, owed ? 1 : 0, __ATOMIC_SEQ_CST);
+}
+int tf__model_install_owed(TfModel *m) { return m ? __atomic_load_n(&m->install_owed, __ATOMIC_SEQ_CST) : 0; }
+void tf__model_owe_install_wait_test(TfModel *m) {
+  if (m) m->owed_next = 0; /* tests: the owed install's wait is over */
+}
+static int take_open(TfModel *m);
+/* 4.1.0: an install owed to m is done now, its engine closed for it (the next take or reference read opens it again, and
+ * only then does the Core see the file). Under the host's lock, which a Session's claim of the engine takes too: never
+ * while a call uses the engine (a Session being made holds m->zs) or a take runs, nor while another Model has the Core's
+ * open model (the install would be busy: nothing is closed for it). force: the app asked (tf_reference_fetch), whatever
+ * the wait after a failure */
+static void owed_close_install(TfModel *m, int force) {
+  if (!m || !m->pm || !tf__model_install_owed(m) || (!force && tf__now_s() < m->owed_next)) return;
+  TfPm *const p = m->pm;
+  tf__pm_lock(p);
+  TfModel *const h = tf__pm_holder(p);
+  if (m->eng_claims == 0 && !take_open(m) && !(h && h != m && h->zm)) {
+    engine_close(m, 0);
+    install_owed_now(m, 1);
+  }
+  tf__pm_unlock(p);
+}
+/* a take of m ended (finished, failed or cancelled): an install owed to it, unless it waits after a failure */
+void tf__model_installs_owed(TfModel *m) { owed_close_install(m, 0); }
+void tf__model_install_owed_now(TfModel *m) { owed_close_install(m, 1); }
+int tf__model_take_running(TfModel *m) { return m && take_open(m); }
+qlc_model *tf__model_engine_test(TfModel *m) { return m ? m->zm : NULL; }
+
+/* 4.1.0: the Core opens the build with the one lease it holds. When that lease is another build's or another key id's
+ * (an update leased its new build while this one stayed open, in this process or an earlier one), the open is refused
+ * with QLC_E_LEASE and QLC_D_LEASE_BUILD or QLC_D_LEASE_KEY_ID: the folder's own build is leased again and the open made
+ * once more, so that an update does not leave the open refused (QLC_D_LEASE_KEY_ID). Without a
+ * Client (the Model outlived it) nothing can be asked: the refusal is the error. */
+static qlc_model *engine_open(TfModel *m, TfClient *c, const char *context, int rate) {
+  qlc_model *zm = tf__pm_open(m->pm, m->dir, m->mbytes, m->mn, context, m->threads, rate, m->pin);
+  if (zm || !c || !tf__pm_open_lease_other()) return zm;
+  TfErrState refused; /* the Core's refusal: the error when no lease may be asked now */
+  tf__err_save(&refused);
+  const int rc = tf__pm_lease_again(c, m->pm, m->mbytes, m->mn, m->manifest, m->build);
+  if (rc == TF__ERR_NOT_NOW) tf__err_restore(&refused);
+  if (rc) return NULL;
+  return tf__pm_open(m->pm, m->dir, m->mbytes, m->mn, context, m->threads, rate, m->pin);
 }
 
 static qlc_stream *model_stream(TfModel *m, const char *context, int rate);
@@ -1147,6 +1271,7 @@ static qlc_stream *model_stream(TfModel *m, const char *context, int rate) {
      * no model is open) */
     if (slot_take(m)) return NULL;
     engine_close(m, 1);
+    install_owed_now(m, 0); /* 4.1.0: no engine of the folder reads the build now */
     if (engine_files(m, context)) return NULL;
     /* 4.0.2 (24.13 item 3): every file of the context is on the device from here, so a lease that cannot be had
      * (no answer, or the Core's needs_connection) needs the lease, not the model */
@@ -1155,13 +1280,14 @@ static qlc_stream *model_stream(TfModel *m, const char *context, int rate) {
      * opens in the lease's grace when the Core allows it; a valid lease returns at once */
     TfClient *c = tf__model_client_hold(m);
     const int no_lease = c && tf__pm_lease(c, m->pm, m->mbytes, m->mn, m->manifest, m->build);
-    tf__client_unhold(c);
     if (no_lease) {
+      tf__client_unhold(c);
       tf__cause_files_here(here);
       return NULL;
     }
     const double t0 = tf__now_s();
-    m->zm = tf__pm_open(m->pm, m->dir, m->mbytes, m->mn, context, m->threads, rate, m->pin);
+    m->zm = engine_open(m, c, context, rate);
+    tf__client_unhold(c);
     tf__cause_files_here(here);
     if (!m->zm) return NULL;
     snprintf(m->eng_context, sizeof m->eng_context, "%s", context);
@@ -1351,7 +1477,9 @@ int tf_model_backend(const TfModel *m, TfBackend *out) {
 
 /* ------------------------------------------------------------------ reference data */
 
-TfReference *tf_model_reference(TfModel *m) { return m && m->has_ref ? &m->ref : NULL; }
+/* 4.1.0: also when a reference pack names the build's tokens (the config in force names one, or one is
+ * stored on this device) */
+TfReference *tf_model_reference(TfModel *m) { return m && (m->has_ref || tf__reference_present(m)) ? &m->ref : NULL; }
 
 /* the manifest's encrypted entry of a role (the first), or NULL */
 const TfJson *tf__model_role_entry(TfModel *m, const char *role) {
@@ -1381,6 +1509,7 @@ qlc_model *tf__model_engine_for_reference(TfModel *m) {
     return NULL;
   }
   if (slot_take(m)) return NULL; /* 4.0.3: the folder's open model (the caller claims the engine) */
+  install_owed_now(m, 0);         /* 4.1.0: the reference data a take kept from its install */
   const char *ctx = m->warm_context[0] ? m->warm_context : m->default_context;
   if (engine_files(m, ctx)) return NULL;
   TfClient *c = tf__model_client_hold(m);
@@ -1388,7 +1517,7 @@ qlc_model *tf__model_engine_for_reference(TfModel *m) {
     tf__client_unhold(c);
     return NULL;
   }
-  m->zm = tf__pm_open(m->pm, m->dir, m->mbytes, m->mn, ctx, m->threads, 16000, m->pin);
+  m->zm = engine_open(m, c, ctx, 16000);
   if (!m->zm) {
     tf__client_unhold(c);
     return NULL;
@@ -1406,10 +1535,15 @@ int tf__model_engine_release(TfModel *m) {
   if (!m) return tf__fail(TF_ERR_INVALID_ARGUMENT, "no model");
   if (m->open) return tf__fail(TF_ERR_SESSION_OPEN, NULL);
   /* 4.0.3: another Model of the folder may have the Core's open model: it is closed too (an idle one), or waited for */
-  tf__model_engine_claim(m);
-  const int rc = m->pm ? slot_take(m) : 0;
-  engine_close(m, 0);
-  tf__model_engine_unclaim(m);
+  TfPm *const p = m->pm;
+  int rc = p ? slot_take(m) : 0;
+  /* 4.1.0: the engine is closed only when no call uses it (a Session being made holds its stream) and no take runs,
+   * decided under the host's lock, which a claim takes: before, a release between a Session's stream and its take freed
+   * the stream that Session went on to use */
+  if (p) tf__pm_lock(p);
+  if (p && (m->eng_claims > 0 || take_open(m))) rc = tf__fail(TF_ERR_SESSION_OPEN, NULL);
+  else engine_close(m, 0);
+  if (p) tf__pm_unlock(p);
   return rc;
 }
 
@@ -1477,7 +1611,7 @@ const char *tf_model_info_json(TfModel *m) {
   } else {
     tf_buf_puts(&b, "null");
   }
-  tf_buf_printf(&b, ",\"reference\":%s,\"sample_clips\":[", m->has_ref ? "true" : "false");
+  tf_buf_printf(&b, ",\"reference\":%s,\"sample_clips\":[", tf_model_reference(m) ? "true" : "false");
   for (int i = 0; i < m->n_clips; ++i) {
     if (i) tf_buf_puts(&b, ",");
     tf_buf_puts(&b, "{\"name\":");

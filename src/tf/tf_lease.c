@@ -72,6 +72,25 @@ struct TfPm {
   long long lease_iat; /* 4.0.2: the server's issue time of the lease in lease.json (0: not known) */
   int open_err;       /* why the key store or the Core could not be made (0 when they were) */
   TfModel *holder;    /* 4.0.3: the Model of the folder that has the Core's one open model, or is opening it (tf_model.c) */
+  /* 4.1.0: the builds of the folder's Models that are open (from tf__model_open to their close), and how many of each:
+   * a new build's trial opens its model only while none is open (tf__pm_trial_take, UPDATE_41.md 44.3) */
+  struct {
+    char build[41];
+    int n;
+  } live[TF_PM_LIVE];
+  /* 4.1.0 (UPDATE_41.md): the update's state of this host in the process */
+  int upd_started;     /* the work of a start (44.4 Failed item 1, 44.5 item 2) is done */
+  int trial;           /* a trial's open, warm chunk and close run: no other open of the folder starts (slot_take waits) */
+  int win_active;      /* a window (44.1) runs: the update leased, or is leasing, a build other than the build in use */
+  int win_abort;       /* a take started (44.7 item 2) or an app's open came (44.3): the window ends at once */
+  int win_other;       /* the Core accepted another build's lease in it, and the build in use's is not back yet */
+  char win_keep[41];   /* the build in use, whose kept lease goes back */
+  char fresh[41];      /* 44.1: the build whose device forms this process's trial install made, until that trial ends */
+  char kept_bad[41];   /* 44.5 item 1: the build whose last kept lease could not be written: kept for no window */
+  struct {
+    char build[41];
+    long long at;
+  } good[4];           /* 44.6 item 5: when each build last had a good lease (in memory; install/lease_good.json on disk) */
   /* 18.4.7.1, this process's lease attempts */
   TfCond cv;           /* an attempt ended */
   int attempting;      /* attempts running now */
@@ -146,14 +165,14 @@ static void row_save(TfPm *p) {
 }
 /* Under the host's lock (one host per folder in the process: the folder's lock). A clear (a verified stop, a refusal,
  * the models removed: no build) always goes; a lease is never replaced by one the server issued earlier (4.0.2) */
-static void rec_save(TfPm *p) {
+static void rec_write(TfPm *p, int force) {
   if (!p->rec) return;
   if (!p->build[0]) {
     remove(p->rec);
     return;
   }
   const long long kept = rec_iat_now(p);
-  if (kept > 0 && p->lease_iat > 0 && p->lease_iat < kept) return;
+  if (!force && kept > 0 && p->lease_iat > 0 && p->lease_iat < kept) return;
   TfBuf b;
   tf_buf_init(&b);
   tf_buf_printf(&b, "{\"build\":\"%s\",\"base\":", p->build);
@@ -162,6 +181,387 @@ static void rec_save(TfPm *p) {
   tf_buf_puts(&b, "}\n");
   if (b.p) tf_write_file(p->rec, b.p, b.n);
   tf_buf_free(&b);
+}
+static void rec_save(TfPm *p) { rec_write(p, 0); }
+
+/* ------------------------------------------------------------------ 4.1.0: each build's last accepted lease
+ * <storage>/install/leases/<build>.json: {"build","base","iat","lease"} (the lease as its answer gave it, base64: it opens
+ * only with this install's key, as the Core's saved state holds it). The Core holds one lease and accepts any lease that
+ * is valid at its clock for its build's signed manifest (quranlab-core core.c qlc_lease_accept has no replay check), so
+ * a build whose lease another build took (an update's download, its trial) gets its own back with no request: swapping
+ * the Core between builds needs the network only once a kept lease is past its time. A verified stop removes every kept
+ * lease (accepting one would take the Core out of its stop), and so does the models' removal (tf__pm_leases_drop). */
+static char *kept_dir(const TfPm *p) {
+  char *inst = p->dir ? tf_path_join(p->dir, "install") : NULL, *d = inst ? tf_path_join(inst, "leases") : NULL;
+  free(inst);
+  return d;
+}
+static char *kept_path(const TfPm *p, const char *build) {
+  char name[64], *d = kept_dir(p);
+  snprintf(name, sizeof name, "%.40s.json", build);
+  char *f = d ? tf_path_join(d, name) : NULL;
+  free(d);
+  return f;
+}
+/* 0 when the record is on the disk, -1 when it could not be written (44.5 item 1: then that build's lease counts as not
+ * kept, and no window may take it out of the Core) */
+static int kept_save(TfPm *p, const char *build, const char *base, long long iat, long long exp, const char *lease64) {
+  char *d = kept_dir(p), *f = kept_path(p, build);
+  TfBuf b;
+  tf_buf_init(&b);
+  tf_buf_printf(&b, "{\"build\":\"%.40s\",\"base\":", build);
+  tf_buf_json_str(&b, base ? base : "");
+  tf_buf_printf(&b, ",\"iat\":%lld,\"exp\":%lld,\"lease\":", iat, exp);
+  tf_buf_json_str(&b, lease64);
+  tf_buf_puts(&b, "}\n");
+  const int rc = d && f && b.p && !b.oom && !tf_mkdirs(d) && !tf_write_file_sync(f, b.p, b.n) ? 0 : -1;
+  if (rc) snprintf(p->kept_bad, sizeof p->kept_bad, "%.40s", build);
+  else if (!strcmp(p->kept_bad, build)) p->kept_bad[0] = 0;
+  tf_buf_free(&b);
+  free(f);
+  free(d);
+  return rc;
+}
+void tf__pm_leases_drop(TfPm *p) {
+  char *d = p ? kept_dir(p) : NULL;
+  if (d) tf__remove_tree(d);
+  free(d);
+}
+/* the kept leases of builds whose folder is gone (pruned, or never installed) go too */
+void tf__pm_leases_tidy(TfPm *p) {
+  char *d = p ? kept_dir(p) : NULL, *models = p && p->dir ? tf_path_join(p->dir, "models") : NULL;
+  char (*names)[256] = (char (*)[256])malloc(64 * 256);
+  const int n = d && models && names ? tf__list_dir(d, names, 64) : 0;
+  for (int i = 0; i < n; ++i) {
+    char build[41];
+    snprintf(build, sizeof build, "%.40s", names[i]);
+    char *bd = tf_path_join(models, build), *mf = bd ? tf_path_join(bd, "manifest.json") : NULL;
+    if (mf && !tf_file_exists(mf)) {
+      char *f = tf_path_join(d, names[i]);
+      if (f) remove(f);
+      free(f);
+    }
+    free(mf);
+    free(bd);
+  }
+  free(names);
+  free(models);
+  free(d);
+}
+int tf__pm_restores; /* tests: kept leases the Core accepted again */
+/* the build's kept lease into the Core again (no request), under the host's lock: 0 when the Core took it, -1 when there
+ * is none or the Core refuses it (past its time, another install's) */
+static int kept_restore(TfPm *p, const char *build) {
+  char *f = kept_path(p, build), *text = NULL, *models = p->dir ? tf_path_join(p->dir, "models") : NULL;
+  char *bd = models ? tf_path_join(models, build) : NULL, *mp = bd ? tf_path_join(bd, "manifest.json") : NULL, *mt = NULL;
+  size_t n = 0, mn = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const char *b = tf_json_str(tf_json_get(j, "build")), *l64 = tf_json_str(tf_json_get(j, "lease")), *base = tf_json_str(tf_json_get(j, "base"));
+  const TfJson *iat = tf_json_get(j, "iat");
+  int rc = -1;
+  uint8_t lease[4096];
+  const int ln = b && !strcmp(b, build) && l64 && strlen(l64) < 5400 ? tf_base64_decode(l64, lease, sizeof lease) : -1;
+  if (ln > 0 && mp && !tf_read_file(mp, &mt, &mn)) {
+    int64_t exp = 0, ra = 0;
+    tf__plat_set_build(p->plat, bd);
+    if (qlc_lease_accept(p->core, lease, (size_t)ln, mt, mn, build, &exp, &ra) == QLC_OK) {
+      snprintf(p->build, sizeof p->build, "%s", build);
+      p->base[0] = 0;
+      if (base && strlen(base) < sizeof p->base) snprintf(p->base, sizeof p->base, "%s", base);
+      p->lease_iat = iat && iat->type == TJ_NUM && iat->num > 0 ? (long long)iat->num : 0;
+      rec_write(p, 1); /* lease.json names the lease the Core holds, an older one too */
+      tf__pm_restores++;
+      rc = 0;
+    }
+  }
+  memset(lease, 0, sizeof lease);
+  free(mt);
+  free(mp);
+  free(bd);
+  free(models);
+  tf_json_free(j);
+  free(text);
+  free(f);
+  return rc;
+}
+/* the same under the host's lock, taken here, and the Core's status after it into *s */
+static int kept_restore_locked(TfPm *p, const char *build, qlc_lease_status *s) {
+  tf_mutex_lock(&p->lock);
+  const int rc = kept_restore(p, build);
+  qlc_tick(p->core, s);
+  tf_mutex_unlock(&p->lock);
+  return rc;
+}
+/* 4.1.0: the Core holds `build`'s lease again when it does not: its kept lease, never a request. 0 when the Core holds a
+ * valid lease of it now, -1 when not (none kept, past its time, a stop) */
+int tf__pm_lease_restore(TfPm *p, const char *build) {
+  if (!p || !build || !*build) return -1;
+  qlc_lease_status s;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  const int rc = s.valid && !strcmp(p->build, build) ? 0 : s.stopped ? -1 : kept_restore(p, build);
+  tf_mutex_unlock(&p->lock);
+  return rc;
+}
+/* 4.1.0 (44.1, 44.3): the kept lease of `build` is valid at the Core's clock (max(now, iat) < exp, as the Core's accept
+ * checks it): 1, else 0 (none kept, no exp kept with it, past it) */
+static int kept_valid_locked(TfPm *p, const char *build) {
+  char *f = kept_path(p, build), *text = NULL;
+  size_t n = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const char *b = tf_json_str(tf_json_get(j, "build"));
+  const TfJson *iat = tf_json_get(j, "iat"), *exp = tf_json_get(j, "exp");
+  qlc_lease_status s;
+  qlc_tick(p->core, &s);
+  const long long now = (long long)s.now, i = iat && iat->type == TJ_NUM ? (long long)iat->num : 0;
+  const int ok = b && !strcmp(b, build) && strcmp(p->kept_bad, build) && tf_json_str(tf_json_get(j, "lease")) && exp && exp->type == TJ_NUM &&
+                 !s.stopped && (now > i ? now : i) < (long long)exp->num;
+  tf_json_free(j);
+  free(text);
+  free(f);
+  return ok;
+}
+int tf__pm_kept_valid(TfPm *p, const char *build) {
+  if (!p || !build || !*build) return 0;
+  tf_mutex_lock(&p->lock);
+  const int ok = kept_valid_locked(p, build);
+  tf_mutex_unlock(&p->lock);
+  return ok;
+}
+/* the Core holds a valid lease of `build` */
+int tf__pm_holds(TfPm *p, const char *build) {
+  if (!p || !build || !*build) return 0;
+  qlc_lease_status s;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  const int held = s.valid && !s.stopped && !strcmp(p->build, build);
+  tf_mutex_unlock(&p->lock);
+  return held;
+}
+/* 44.5 item 2, the put-back: the build in use's kept lease into the Core again, its bytes, its manifest and its build, and
+ * nothing else (no time, no piece, no attempt told, nothing of its row). 0 when the Core took it (or holds it); else -1 */
+int tf__pm_put_back(TfPm *p, const char *build) {
+  if (!p || !build || !*build) return -1;
+  qlc_lease_status s;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  const int rc = s.stopped ? -1 : s.valid && !strcmp(p->build, build) ? 0 : kept_restore(p, build);
+  if (!rc && !strcmp(p->win_keep, build)) p->win_other = 0;
+  tf_mutex_unlock(&p->lock);
+  return rc;
+}
+/* a build's kept lease goes (44.4: a failed build's) */
+void tf__pm_kept_drop(TfPm *p, const char *build) {
+  char *f = p && build ? kept_path(p, build) : NULL;
+  if (f) remove(f);
+  free(f);
+}
+/* the folder a build's kept lease names (the files of its lease answer): 1 with it, else 0 */
+int tf__pm_kept_base(TfPm *p, const char *build, char *out, size_t cap) {
+  out[0] = 0;
+  char *f = p && build ? kept_path(p, build) : NULL, *text = NULL;
+  size_t n = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const char *b = tf_json_str(tf_json_get(j, "build")), *base = tf_json_str(tf_json_get(j, "base"));
+  const int ok = b && !strcmp(b, build) && base && *base && strlen(base) < cap;
+  if (ok) snprintf(out, cap, "%s", base);
+  tf_json_free(j);
+  free(text);
+  free(f);
+  return ok;
+}
+
+/* ------------------------------------------------------------------ 4.1.0 (UPDATE_41.md): the update's state
+ * 44.4 Failed item 1, 44.5 item 2: the work of a start, once per host in the process (a host is made at a start, and lives
+ * while a Client or a Model of the folder does) */
+int tf__pm_update_start(TfPm *p) {
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  const int first = !p->upd_started;
+  p->upd_started = 1;
+  tf_mutex_unlock(&p->lock);
+  return first;
+}
+/* the trial's open, warm chunk and close: taken only while no model of the folder is open and none is being opened (no
+ * holder, no open model, no live Model); while it is on, a Model's open of the folder waits (tf_model.c slot_take) */
+int tf__pm_trial_take(TfPm *p) {
+  if (!p) return -1;
+  tf_mutex_lock(&p->lock);
+  /* 44.3: a window that an app's open or a take ended does not go on to the open */
+  if (p->win_active && p->win_abort) {
+    tf_mutex_unlock(&p->lock);
+    return -2;
+  }
+  int live = 0;
+  for (int i = 0; i < TF_PM_LIVE; ++i) live += p->live[i].n > 0;
+  const int ok = !p->trial && !p->holder && p->open_models == 0 && !live;
+  if (ok) p->trial = 1;
+  tf_mutex_unlock(&p->lock);
+  return ok ? 0 : -1;
+}
+/* the same condition, nothing taken */
+int tf__pm_trial_free(TfPm *p) {
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  int live = 0;
+  for (int i = 0; i < TF_PM_LIVE; ++i) live += p->live[i].n > 0;
+  const int ok = !p->trial && !p->holder && p->open_models == 0 && !live;
+  tf_mutex_unlock(&p->lock);
+  return ok;
+}
+/* 44.6 item 4 in a trial: the Core refused the new build's open for another build's lease; its kept lease again (valid at the
+ * Core's clock), whatever lease.json says, inside the window. 0 when the Core took it */
+int tf__pm_kept_again(TfPm *p, const char *build) {
+  if (!p || !build) return -1;
+  tf_mutex_lock(&p->lock);
+  int rc = -1;
+  if (!(p->win_active && p->win_abort) && kept_valid_locked(p, build)) {
+    rc = kept_restore(p, build);
+    if (!rc && p->win_active) p->win_other = 1;
+  }
+  tf_mutex_unlock(&p->lock);
+  return rc;
+}
+void tf__pm_trial_give(TfPm *p) {
+  if (!p) return;
+  tf_mutex_lock(&p->lock);
+  p->trial = 0;
+  tf_cond_signal(&p->cv);
+  tf_mutex_unlock(&p->lock);
+}
+int tf__pm_trial_on(TfPm *p) { return p && p->trial; } /* under the host's lock */
+/* waits (at most max_s) for a trial's open, warm chunk and close to end: 0 when none runs now */
+int tf__pm_trial_wait(TfPm *p, double max_s) {
+  if (!p) return 0;
+  const double until = tf__now_s() + max_s;
+  tf_mutex_lock(&p->lock);
+  while (p->trial && tf__now_s() < until) tf_cond_wait_ms(&p->cv, &p->lock, 10);
+  const int on = p->trial;
+  tf_mutex_unlock(&p->lock);
+  return on ? -1 : 0;
+}
+void tf__pm_fresh(TfPm *p, const char *build, int on) {
+  if (!p || !build) return;
+  tf_mutex_lock(&p->lock);
+  if (on) snprintf(p->fresh, sizeof p->fresh, "%.40s", build);
+  else if (!strcmp(p->fresh, build)) p->fresh[0] = 0;
+  tf_mutex_unlock(&p->lock);
+}
+int tf__pm_fresh_is(TfPm *p, const char *build) {
+  if (!p || !build) return 0;
+  tf_mutex_lock(&p->lock);
+  const int yes = p->fresh[0] && !strcmp(p->fresh, build);
+  tf_mutex_unlock(&p->lock);
+  return yes;
+}
+/* 44.1, 44.5: a window, which may lease a build other than `keep` (the build in use). -1 when one runs already */
+int tf__pm_window_begin(TfPm *p, const char *keep) {
+  if (!p) return -1;
+  tf_mutex_lock(&p->lock);
+  const int ok = !p->win_active;
+  if (ok) {
+    p->win_active = 1;
+    p->win_abort = 0;
+    p->win_other = 0;
+    snprintf(p->win_keep, sizeof p->win_keep, "%s", keep ? keep : "");
+  }
+  tf_mutex_unlock(&p->lock);
+  return ok ? 0 : -1;
+}
+/* the window ends: 1 when the Core still holds the other build's lease it accepted in it (the caller puts the build in
+ * use's back, 44.5 item 2), 0 when nothing is to be put back (none was accepted: 44.5 item 4; or it is back already) */
+int tf__pm_window_end(TfPm *p) {
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  const int other = p->win_active && p->win_other;
+  p->win_active = p->win_abort = p->win_other = 0;
+  tf_cond_signal(&p->cv);
+  tf_mutex_unlock(&p->lock);
+  return other;
+}
+int tf__pm_window_on(TfPm *p) {
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  const int on = p->win_active;
+  tf_mutex_unlock(&p->lock);
+  return on;
+}
+int tf__pm_window_aborted(TfPm *p) {
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  const int a = p->win_active && p->win_abort;
+  tf_mutex_unlock(&p->lock);
+  return a;
+}
+/* 44.7 item 2, 44.3: a take starts, or the app's open comes: the window ends at once. The build in use's kept lease goes
+ * back now, before the take starts, when the window had another build's accepted (a local call); the window's own thread
+ * then stops between files */
+void tf__pm_window_stop(TfPm *p) {
+  if (!p) return;
+  tf_mutex_lock(&p->lock);
+  /* 44.3: a trial in its open, warm chunk and close is not ended: the open (or the take) waits for it (slot_take), and its
+   * window puts the lease back before it lets the slot go */
+  if (p->win_active && !p->trial) {
+    p->win_abort = 1;
+    if (p->win_other && p->win_keep[0] && kept_restore(p, p->win_keep) == 0) p->win_other = 0;
+  }
+  tf_mutex_unlock(&p->lock);
+}
+
+/* 44.6 item 5, the lease floor: the time of a build's last good lease (a lease the Core accepted from an answer), in memory
+ * and in install/lease_good.json ({"<build>": unix s}, the last 4 builds). A write that fails never lifts it; a value read
+ * back from disk never lowers the one in memory */
+#define TF_LEASE_FLOOR_S 1800
+static char *good_path(const TfPm *p) {
+  char *inst = p->dir ? tf_path_join(p->dir, "install") : NULL, *f = inst ? tf_path_join(inst, "lease_good.json") : NULL;
+  free(inst);
+  return f;
+}
+static long long good_mem(const TfPm *p, const char *build) {
+  for (int i = 0; i < 4; ++i)
+    if (!strcmp(p->good[i].build, build)) return p->good[i].at;
+  return 0;
+}
+static void good_note(TfPm *p, const char *build, long long at) { /* under the host's lock */
+  int k = 3;
+  for (int i = 0; i < 4; ++i)
+    if (!strcmp(p->good[i].build, build)) k = i;
+  for (int i = k; i > 0; --i) p->good[i] = p->good[i - 1];
+  snprintf(p->good[0].build, sizeof p->good[0].build, "%.40s", build);
+  p->good[0].at = at;
+  char *f = good_path(p);
+  TfBuf b;
+  tf_buf_init(&b);
+  tf_buf_puts(&b, "{");
+  for (int i = 0, n = 0; i < 4; ++i)
+    if (p->good[i].build[0]) tf_buf_printf(&b, "%s\"%s\":%lld", n++ ? "," : "", p->good[i].build, p->good[i].at);
+  tf_buf_puts(&b, "}\n");
+  if (f && b.p && !b.oom) tf_write_file(f, b.p, b.n);
+  tf_buf_free(&b);
+  free(f);
+}
+/* 1 while `build` had a good lease less than TF_LEASE_FLOOR_S ago (memory, or the disk when later) */
+static int good_recent(TfPm *p, const char *build) {
+  long long at = good_mem(p, build);
+  char *f = good_path(p), *text = NULL;
+  size_t n = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const TfJson *v = tf_json_get(j, build);
+  if (v && v->type == TJ_NUM && (long long)v->num > at) at = (long long)v->num;
+  tf_json_free(j);
+  free(text);
+  free(f);
+  const long long now = now_s();
+  return at > 0 && now >= at && now - at < TF_LEASE_FLOOR_S;
+}
+
+/* the build whose lease the Core holds, as lease.json names it ("" for none) */
+void tf__pm_lease_build(TfPm *p, char out[41]) {
+  out[0] = 0;
+  if (!p) return;
+  tf_mutex_lock(&p->lock);
+  snprintf(out, 41, "%s", p->build);
+  tf_mutex_unlock(&p->lock);
 }
 
 /* qlc_detail's codes by name (qlcore.h QLC_D_*), for the messages */
@@ -375,6 +775,7 @@ TfPm *tf__pm_existing(TfClient *c) {
   return tf__pm(c);
 }
 qlc_core *tf__pm_core(TfPm *p) { return p ? p->core : NULL; }
+TfPm *tf__pm_if_made(TfClient *c) { return c ? *slot(c) : NULL; } /* 4.1.0: the Client's Core host, never made here */
 TfIkey *tf__pm_ikey(TfPm *p) { return p ? p->ik : NULL; }
 TfPlat *tf__pm_plat(TfPm *p) { return p ? p->plat : NULL; }
 /* where the files of `build` are: the base of the lease answer for that build, or NULL (the default host's URLs) */
@@ -404,6 +805,56 @@ void tf__pm_retain(TfPm *p) {
   tf_mutex_unlock(&p->lock);
 }
 void tf__pm_release(TfPm *p) { pm_drop(p); }
+/* 4.1.0: a Model of `build` opens (add 1) or closes (add -1) on this host */
+void tf__pm_live(TfPm *p, const char *build, int add) {
+  if (!p || !build || !*build) return;
+  tf_mutex_lock(&p->lock);
+  int at = -1, free_at = -1;
+  for (int i = 0; i < TF_PM_LIVE; ++i) {
+    if (p->live[i].n > 0 && !strcmp(p->live[i].build, build)) at = i;
+    else if (p->live[i].n <= 0 && free_at < 0) free_at = i;
+  }
+  if (at < 0 && add > 0 && free_at >= 0) {
+    at = free_at;
+    snprintf(p->live[at].build, sizeof p->live[at].build, "%s", build);
+    p->live[at].n = 0;
+  }
+  if (at >= 0) {
+    p->live[at].n += add;
+    if (p->live[at].n <= 0) p->live[at].n = 0, p->live[at].build[0] = 0;
+  }
+  tf_mutex_unlock(&p->lock);
+}
+/* 1 and the build of an open Model of this host into out (the first one), 0 when none is open */
+int tf__pm_live_first(TfPm *p, char out[41]) {
+  out[0] = 0;
+  if (!p) return 0;
+  tf_mutex_lock(&p->lock);
+  for (int i = 0; i < TF_PM_LIVE && !out[0]; ++i)
+    if (p->live[i].n > 0) snprintf(out, 41, "%s", p->live[i].build);
+  tf_mutex_unlock(&p->lock);
+  return out[0] != 0;
+}
+/* 1 when a Model of `build` is open on this host */
+int tf__pm_live_has(TfPm *p, const char *build) {
+  if (!p || !build || !*build) return 0;
+  int has = 0;
+  tf_mutex_lock(&p->lock);
+  for (int i = 0; i < TF_PM_LIVE; ++i)
+    if (p->live[i].n > 0 && !strcmp(p->live[i].build, build)) has = 1;
+  tf_mutex_unlock(&p->lock);
+  return has;
+}
+/* 1 when a Model of a build other than `build` is open on this host */
+int tf__pm_live_other(TfPm *p, const char *build) {
+  if (!p) return 0;
+  int other = 0;
+  tf_mutex_lock(&p->lock);
+  for (int i = 0; i < TF_PM_LIVE; ++i)
+    if (p->live[i].n > 0 && (!build || strcmp(p->live[i].build, build))) other = 1;
+  tf_mutex_unlock(&p->lock);
+  return other;
+}
 /* the Client goes: the host stays while a model of its Core is open */
 void tf__pm_client_gone(TfClient *c) {
   TfPm **s = slot(c), *p = *s;
@@ -508,6 +959,7 @@ static int refusal(TfClient *c, TfPm *p, const TfHttpResponse *r) {
     p->build[0] = p->base[0] = 0; /* the Core cleared its lease */
     p->lease_iat = 0;
     rec_save(p);
+    tf__pm_leases_drop(p); /* 4.1.0: no kept lease may take the Core out of its stop */
   }
   tf_mutex_unlock(&p->lock);
   if (st != QLC_E_STOPPED) return 0;
@@ -561,9 +1013,32 @@ typedef struct {
   const char *manifest, *build;
   size_t mn;
   int accepted; /* the Core accepted a lease */
-  int bad;      /* the first 200 that was not taken: 1 no lease, 2 a base off the allow-list, 3 a lease the Core refused */
+  int bad;      /* the first 200 that was not taken: 1 no lease, 2 a base off the allow-list, 3 a lease the Core refused, 4 a
+                   new build's lease that came after its window ended (a take started: not accepted) */
   int a, d;     /* the Core's status and detail for 3 */
+  int newb;     /* 4.1.0: a new build's lease (44.6 item 6): the build in use's row is not touched; inside a window */
+  int keep;     /* the build in use's lease asked to be kept (44.5 item 1) */
+  int kept_only; /* that answer came while a window or a trial ran: kept on disk, not accepted */
 } LeaseTake;
+/* 4.1.0: this thread's lease attempt is for a new build (tf__pm_lease_new), and how its last request ended */
+static _Thread_local int t_newb;
+static _Thread_local int t_keep;
+static _Thread_local int t_saved; /* the last lease_once's answer was only kept (no lease obtained) */
+static _Thread_local TfLeaseEnd t_le;
+/* 4.1.0 (spec fix 17, PROTECTED_MODEL.md 18.4.7.4): the server's signed time of a lease answer goes to the Core before the
+ * accept of the same answer, so the lease is judged at the server's time, when the Core has qlc_lease_time (a Core of the
+ * clock anchor, QLC_CLOCK_ANCHOR: the pinned Core 4.1.0-c4 is one; UPDATE_41.md 44.8). Its status is never the app's error:
+ * the answer is taken as it is either way. */
+typedef int (*LeaseTimeFn)(qlc_core *c, const char *time, size_t n);
+int (*tf__lease_time_test)(qlc_core *c, const char *time, size_t n);
+static LeaseTimeFn lease_time_fn(void) {
+  if (tf__lease_time_test) return tf__lease_time_test;
+#ifdef QLC_CLOCK_ANCHOR
+  return qlc_lease_time;
+#else
+  return NULL; /* a Core without the clock anchor is handed nothing */
+#endif
+}
 static int lease_taken(void *user, const TfHttpResponse *r) {
   LeaseTake *t = (LeaseTake *)user;
   if (r->status != 200) return 0;
@@ -581,9 +1056,26 @@ static int lease_taken(void *user, const TfHttpResponse *r) {
     TfPm *p = t->p;
     tf_mutex_lock(&p->lock);
     int64_t exp = 0, ra = 0;
-    a = qlc_lease_accept(p->core, lease, (size_t)ln, t->manifest, t->mn, t->build, &exp, &ra);
-    d = qlc_detail(p->core);
-    if (a == QLC_OK) {
+    const char *tm = tf_json_str(tf_json_get(j, "time"));
+    const LeaseTimeFn set_time = tm ? lease_time_fn() : NULL;
+    if (set_time) (void)set_time(p->core, tm, strlen(tm));
+    /* 44.7 item 2: a new build's window that a take ended accepts nothing more */
+    const int cut = t->newb && p->win_active && p->win_abort;
+    /* an answer for another build than the window's (a keep, a refresh, a forced lease) that comes while a window or a
+     * trial runs: kept on disk for the swap back, never accepted under them */
+    const int hold = !cut && !t->newb && (p->win_active || p->trial);
+    a = cut || hold ? QLC_E_BUSY : qlc_lease_accept(p->core, lease, (size_t)ln, t->manifest, t->mn, t->build, &exp, &ra);
+    d = cut || hold ? 0 : qlc_detail(p->core);
+    if (cut) why = 4;
+    if (hold) {
+      const TfJson *ij = tf_json_get(j, "iat"), *ej = tf_json_get(j, "exp");
+      if (ej && ej->type == TJ_NUM && ej->num > 0) {
+        kept_save(p, t->build, base ? base : "", ij && ij->type == TJ_NUM ? (long long)ij->num : 0, (long long)ej->num, lease64);
+        if (cert) tf__ikey_set_cert(p->ik, cert); /* the install's certificate, not the lease's: kept as on an accept */
+        ok = 1;
+        t->kept_only = 1;
+      }
+    } else if (a == QLC_OK) {
       /* the data piece after the accept (the file's comment): the lease was granted under the piece in force, which
        * the accept made the last good one; this one is in force from the next ask. A piece that does not verify
        * changes nothing. */
@@ -597,12 +1089,18 @@ static int lease_taken(void *user, const TfHttpResponse *r) {
       const TfJson *iat = tf_json_get(j, "iat");
       p->lease_iat = iat && iat->type == TJ_NUM && iat->num > 0 ? (long long)iat->num : 0;
       rec_save(p);
+      kept_save(p, t->build, p->base, p->lease_iat, (long long)exp, lease64); /* 4.1.0: this build's lease, for a swap back with no request */
+      good_note(p, t->build, now_s()); /* 44.6 item 5 */
       if (cert) tf__ikey_set_cert(p->ik, cert);
-      p->fails = 0;
-      p->next_try = 0;
-      row_save(p);
+      if (t->newb) {
+        if (p->win_active) p->win_other = 1; /* the build in use's lease goes back when the window ends */
+      } else {
+        p->fails = 0;
+        p->next_try = 0;
+        row_save(p);
+      }
       ok = t->accepted = 1;
-    } else {
+    } else if (!cut) {
       why = 3;
     }
     tf_mutex_unlock(&p->lock);
@@ -688,16 +1186,23 @@ static int lease_once(TfClient *c, TfPm *p, const char *manifest, size_t mn, con
   lt.manifest = manifest;
   lt.mn = mn;
   lt.build = build;
+  lt.newb = t_newb;
+  lt.keep = t_keep;
+  t_saved = 0;
   rc = b.p ? tf__client_call_lease(c, b.p, lease_taken, &lt, &r) : tf__fail(TF_ERR_ENGINE_FAILED, "out of memory");
   tf_buf_free(&b);
   if (rc) {
     t_retry_after = r.retry_after;
+    t_le.http_status = 0;
+    snprintf(t_le.code, sizeof t_le.code, "%s", !strcmp(tf__cause_reason(), "timeout") ? "timeout" : "network");
     tf_http_response_free(&r);
     return rc;
   }
   if (r.status != 200) {
     char code[48], why[48], check[48];
     http_code(&r, code, why, check);
+    t_le.http_status = r.status; /* 4.1.0: how a new build's lease ended (44.4's table) */
+    snprintf(t_le.code, sizeof t_le.code, "%.32s", code[0] ? code : r.status == 429 ? "rate_limited" : "http");
     t_retry_after = r.retry_after; /* a 503 lease_unavailable is unreachable: asked again after it, never a refusal */
     t_cause = r.status == 429 || r.status >= 500 || r.status < 400 ? 1 : !strcmp(code, "install_cert_invalid") || !strcmp(code, "lease_attestation_required") ? 5
               : r.status == 400 || !strcmp(code, "challenge_invalid") ? 6 : 2;
@@ -743,8 +1248,7 @@ static int lease_once(TfClient *c, TfPm *p, const char *manifest, size_t mn, con
       /* 24.4 rule 3: a refusal the Core did not verify as a stop (an unsigned one too) is server_rejected, reason
        * refused with the server's error (the integrity check's own reason for lease_integrity_failed). Only the API's
        * own answer is a refusal: a 4xx without its JSON error (a proxy's, a firewall's or a captive portal's page) is
-       * http, tried later as a 5xx is (24.3; 18.4.7.1 counts it unreachable; Stage B, staging, 11-18: an HTML 403 read
-       * refused) */
+       * http, tried later as a 5xx is (24.3; 18.4.7.1 counts it unreachable; an HTML 403 must not read refused) */
       rc = tf__fail(TF_ERR_SERVER_REJECTED, "%s%s%s", code[0] ? code : "refused", why[0] ? ": " : "", why);
       tf__cause_now(rc, "lease", "refused", r.status, NULL, code);
     } else {
@@ -756,8 +1260,15 @@ static int lease_once(TfClient *c, TfPm *p, const char *manifest, size_t mn, con
   }
   /* a 200: the Core accepted its lease on the host that gave it (lease_taken), or every host was unreachable and this
    * is the first host's answer, which fails as it did there */
-  if (!lt.accepted) {
-    if (lt.bad == 3) {
+  t_saved = lt.kept_only;
+  if (!lt.accepted && !lt.kept_only) {
+    t_le.http_status = 200;
+    t_le.code[0] = 0;
+    t_le.core_status = lt.bad == 3 ? lt.a : 0;
+    t_le.core_detail = lt.bad == 3 ? lt.d : 0;
+    if (lt.bad == 4) {
+      rc = tf__fail(TF__ERR_NOT_NOW, "a take started: the new build's lease was not taken");
+    } else if (lt.bad == 3) {
       t_cause = tf__pm_lease_expired(lt.a, lt.d) ? 3 : 6;
       rc = tf__pm_error(lt.a, lt.d);
     } else if (lt.bad == 2) {
@@ -790,13 +1301,15 @@ static const char *grace_reason(int st) {
 }
 /* An attempt that brought no lease, told to the Core by how it ended (the file's comment). seq0: this thread's
  * request count before it; code: the code a call fails with for it. */
+int tf__pm_attempts_told; /* tests: attempts told to the Core (qlc_lease_attempt) */
 static void attempt_ended(TfPm *p, unsigned seq0, int code, int stopped) {
   int st = 0, api = 0;
   const unsigned seq = tf__http_answer(&st, &api);
-  if (stopped || seq == seq0) return;
+  if (stopped || seq == seq0 || seq0 == (unsigned)-1) return; /* -1: an attempt not told (pm_lease) */
   const int refused = st >= 400 && st < 500 && st != 429 && api;
   tf_mutex_lock(&p->lock);
   qlc_lease_attempt(p->core, refused ? QLC_ATTEMPT_REFUSED : QLC_ATTEMPT_UNREACHABLE);
+  tf__pm_attempts_told++;
   p->att_end = tf__now_s();
   p->att_unreachable = !refused;
   p->att_code = code;
@@ -838,8 +1351,8 @@ void tf__pm_closing(TfClient *c, double max_s) {
 /* an attempt that failed because the Client's close cancelled its requests: no failed attempt (no unreachable told to
  * the Core, no failure row, no wait) */
 static int cut_by_close(TfClient *c, int rc) {
-  volatile int *f = rc ? tf__client_cancel_flag(c) : NULL;
-  return f && *f;
+  volatile int *f = rc ? tf__client_cancel_flag(c) : NULL, *t = rc ? tf__client_thread_cancel_get() : NULL;
+  return (f && *f) || (t && *t); /* the Client's close, or this thread's own cancel (tf_client_remove_models' stop) */
 }
 int tf__pm_grace(TfPm *p, long long *until) {
   int64_t u = 0;
@@ -854,7 +1367,7 @@ int tf__pm_grace(TfPm *p, long long *until) {
 static void grace_report(TfPm *p) {
   tf_mutex_lock(&p->lock);
   const int st = p->att_status;
-  char why[33]; /* 16 until 11-18: lease_unavailable reached the report cut to lease_unavailab (Stage B) */
+  char why[33]; /* not 16: lease_unavailable would reach the report cut to lease_unavailab */
   snprintf(why, sizeof why, "%s", p->att_reason[0] ? p->att_reason : "network");
   tf_mutex_unlock(&p->lock);
   tf__rep_silent("lease", "grace", st, NULL, why);
@@ -885,7 +1398,54 @@ static void row_ended(TfPm *p) {
 }
 int tf__pm_fails(TfPm *p) { return p ? p->fails : 0; }
 
+static int pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build, int force);
 int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build) {
+  return pm_lease(c, p, manifest, mn, m, build, 0);
+}
+/* 4.1.0: a forced lease (the Core refused an open of the build for a lease of another build or key id) asks the server at
+ * most once a build per TF_FORCED_LEASE_S, across Clients and restarts (install/lease_again.json: {"<build>": unix s},
+ * the last 4 builds): a server that keeps issuing a lease the Core refuses gets one request per build and half hour, not
+ * one per open (thousands of requests a day otherwise). Past that the open fails with the Core's error, as before. */
+#define TF_FORCED_LEASE_S 1800
+static char *forced_path(const TfPm *p) {
+  char *inst = p->dir ? tf_path_join(p->dir, "install") : NULL, *f = inst ? tf_path_join(inst, "lease_again.json") : NULL;
+  free(inst);
+  return f;
+}
+/* 1 when a forced request for `build` may go now, and then it is noted */
+static int forced_take(TfPm *p, const char *build) {
+  char *f = forced_path(p), *text = NULL;
+  size_t n = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const long long now = now_s();
+  const TfJson *last = tf_json_get(j, build);
+  const int may = !(last && last->type == TJ_NUM && now >= (long long)last->num && now - (long long)last->num < TF_FORCED_LEASE_S);
+  if (may && f) {
+    TfBuf b;
+    tf_buf_init(&b);
+    tf_buf_printf(&b, "{\"%.40s\":%lld", build, now);
+    for (int i = 0, kept = 0; j && j->type == TJ_OBJ && i < j->n && kept < 3; ++i) {
+      const TfJson *e = &j->kids[i];
+      if (!e->key || strlen(e->key) != 40 || !strcmp(e->key, build) || e->type != TJ_NUM) continue;
+      tf_buf_printf(&b, ",\"%s\":%lld", e->key, (long long)e->num);
+      kept++;
+    }
+    tf_buf_puts(&b, "}\n");
+    if (b.p && !b.oom) tf_write_file(f, b.p, b.n);
+    tf_buf_free(&b);
+  }
+  tf_json_free(j);
+  free(text);
+  free(f);
+  return may;
+}
+/* 4.1.0: the lease of `build` asked again even when the host's record says the Core holds a valid one for it: the Core
+ * refused an open of that build for a lease of another build or key id (tf__pm_open_lease_other). Its kept lease first;
+ * a request at most once a build per TF_FORCED_LEASE_S, else TF__ERR_NOT_NOW (the open keeps the Core's error) */
+int tf__pm_lease_again(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build) {
+  return pm_lease(c, p, manifest, mn, m, build, 1);
+}
+static int pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build, int force) {
   if (!p) return tf__error_code() ? tf__error_code() : tf__fail(TF_ERR_STORAGE_FAILED, "no install key store");
   qlc_lease_status s;
   tf_mutex_lock(&p->lock);
@@ -894,22 +1454,31 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
   tf_mutex_unlock(&p->lock);
   if (s.stopped && !*tf__client_gate(c)) {
     /* a stop an earlier run verified: the key is accepted again only through a new lease */
-  } else if (s.valid && same) {
+  } else if (s.valid && same && !force) {
     if (s.refresh_due && !p->next_try) p->next_try = now_s(); /* the timer refreshes it */
     return 0;
+  } else if (!s.stopped && (!same || force) && kept_restore_locked(p, build, &s) == 0) {
+    /* 4.1.0: the Core held another build's lease (an update's download or trial took it), or refused an open for a lease
+     * of another build: this build's kept lease, still valid, is the Core's again with no request */
+    if (s.refresh_due && !p->next_try) p->next_try = now_s();
+    return 0;
   }
+  if (force && !forced_take(p, build)) return tf__fail(TF__ERR_NOT_NOW, "a forced lease of this build was asked less than 30 minutes ago");
   if (p->route_off) return off_cause(tf__fail(TF_ERR_MODEL_UNAVAILABLE, NULL), "lease", 404, "not_found");
   /* 18.4.7.1: this build's lease has expired. An unreachable outcome of this process less than a minute old serves the
    * open without a new request; else it waits for an attempt already running, then makes its own, all within ONE wait
    * of at most 10 s (`until`). An attempt of another thread still running at `until` is unreachable for this open (its
-   * answer is used when it comes: a lease accepted, a refusal told to the Core). Until 11-18 the open waited 10 s for
-   * the running attempt, then gave its own attempt 10 s more, and a second call of the same open waited for the
-   * running one again: 32 s on staging behind a hanging lease request (Stage B). */
+   * answer is used when it comes: a lease accepted, a refusal told to the Core). Without the one wait the open would
+   * wait 10 s for the running attempt, then give its own attempt 10 s more, and a second call of the same open would
+   * wait for the running one again: 32 s behind a hanging lease request. */
   const int expired = s.has_lease && !s.valid && !s.stopped && same;
+  /* another build's lease in the Core (an update's window with nothing kept): this build's open has the same 10 s bound
+   * (18.4.7.1); nothing is told to the Core (the attempt is not of the lease it holds) */
+  const int other = s.has_lease && !s.stopped && !same;
   /* 18.4.7.3 item 3: an open while the lease is in its grace, during a row of failures, waits for the row's next
    * attempt like the SDK's own attempts (no request now); a call with no usable lease asks at once (item 4) */
   if (expired && p->fails > 0 && p->next_try > now_s() && tf__pm_grace(p, NULL)) return 0; /* the open reports it */
-  double until = 0;
+  double until = other ? tf__now_s() + tf__lease_wait_s : 0;
   if (expired) {
     tf_mutex_lock(&p->lock);
     until = tf__now_s() + tf__lease_wait_s;
@@ -919,6 +1488,7 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
       reuse = p->att_end > 0 && p->att_unreachable && tf__now_s() - p->att_end < tf__lease_reuse_s;
       if (!reuse && p->attempting) {
         qlc_lease_attempt(p->core, QLC_ATTEMPT_UNREACHABLE);
+        tf__pm_attempts_told++;
         p->att_end = tf__now_s();
         p->att_unreachable = 1;
         p->att_code = TF_ERR_NEEDS_CONNECTION;
@@ -935,14 +1505,16 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
       if (tf__pm_grace(p, NULL)) return 0; /* the open reports it (tf__pm_open) */
       const int rc = code == TF_ERR_DOWNLOAD_FAILED ? tf__fail(code, "the lease request of less than a minute ago brought no lease")
                                                    : tf__fail(TF_ERR_NEEDS_CONNECTION, NULL);
-      /* 24.3: the cause is the attempt this open reuses (until 11-18 it had none, and the report read download, other) */
+      /* 24.3: the cause is the attempt this open reuses (without it the report would read download, other) */
       tf__cause_now(rc, "lease", why, st, NULL, !strcmp(why, "lease_unavailable") ? why : NULL);
       return rc;
     }
   }
   attempt_begin(p);
-  const unsigned seq0 = tf__http_answer(NULL, NULL);
-  if (expired) tf__client_deadline(until);
+  /* 4.1.0 (PROTECTED_MODEL.md 18.4.7, 44.6 item 6): an attempt while the Core holds another build's lease is not told to the
+   * Core (it would keep the outcome with that lease) */
+  const unsigned seq0 = s.has_lease && !same && !s.stopped ? (unsigned)-1 : tf__http_answer(NULL, NULL);
+  if (until > 0) tf__client_deadline(until);
   t_stopped = 0;
   t_retry_after = 0;
   int renewed = 0, rc = 0;
@@ -962,19 +1534,18 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
   if (rc == 1) rc = tf__fail(TF_ERR_SERVER_REJECTED, "the lease was refused twice"); /* rule 3: a refusal, not a stop */
   /* 4.0.2: an attempt the Client's close cancelled is none: nothing told to the Core, counted or kept */
   const int cut = cut_by_close(c, rc);
-  if (!cut) tf__client_count_lease(c, rc ? t_cause : 0); /* 17.8 lease: a request was made */
+  if (!cut && (rc || !t_saved)) tf__client_count_lease(c, rc ? t_cause : 0); /* a kept-only answer: no lease obtained */ /* 17.8 lease: a request was made */
   const int stopped = t_stopped;
   /* no answer, or try later: a valid lease of this build still opens it */
   if (rc && (rc == TF__ERR_NETWORK || rc == TF__ERR_HTTP) && s.valid && same) {
     if (!cut) attempt_ended(p, seq0, rc == TF__ERR_NETWORK ? net_code() : TF_ERR_DOWNLOAD_FAILED, stopped);
     attempt_done(p, 0);
-    if (!cut && tf__http_answer(NULL, NULL) != seq0) row_failed(p, t_retry_after); /* 18.4.7.3: an attempt that asked */
+    if (!cut && tf__http_answer(NULL, NULL) != seq0 && seq0 != (unsigned)-1) row_failed(p, t_retry_after); /* 18.4.7.3: an attempt that asked */
     tf__clear_error();
     return 0;
   }
   /* 24.4 rule 1: needs_connection only when no answer came at all; an answer that began and then stalled (24.3
-   * `timeout`) is an answer, download_failed by rule 2 (until 11-18 it was needs_connection, and the report lost its
-   * cause: Stage B, staging) */
+   * `timeout`) is an answer, download_failed by rule 2 (as needs_connection, the report would lose its cause) */
   if (rc == TF__ERR_NETWORK) {
     const int nc = net_code();
     rc = tf__fail(nc, nc == TF_ERR_DOWNLOAD_FAILED ? "the lease answer began and then stalled" : NULL);
@@ -983,10 +1554,10 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
    * download_failed, never the server_rejected an internal HTTP error would read as: try again later */
   if (rc == TF__ERR_HTTP) rc = tf__error_as(TF_ERR_DOWNLOAD_FAILED);
   if (rc && !cut) attempt_ended(p, seq0, rc, stopped);
-  attempt_done(p, !rc);
+  attempt_done(p, !rc && !t_saved);
   /* 18.4.7.3: the app's attempt is a failed attempt like any other, its Retry-After a floor; a call that met a held
    * route (28.11 item 2: it failed as that answer did, without a request) asked nothing and draws no new wait */
-  if (rc && !stopped && !cut && tf__http_answer(NULL, NULL) != seq0) row_failed(p, t_retry_after);
+  if (rc && !stopped && !cut && (seq0 == (unsigned)-1 || tf__http_answer(NULL, NULL) != seq0)) row_failed(p, t_retry_after);
   else if (stopped) row_ended(p);
   /* 18.4.7.1: the expired lease opens in its grace (the Core decides: an attempt ended unreachable since the lease,
    * none refused, before exp + 86400); the timer asks again after the row's wait */
@@ -994,6 +1565,191 @@ int tf__pm_lease(TfClient *c, TfPm *p, const char *manifest, size_t mn, const Tf
     tf__clear_error();
     return 0; /* the open reports it (tf__pm_open) */
   }
+  return rc;
+}
+
+/* 4.1.0 (44.6 item 3): the new build's lease attempts that bring no lease wait in a row of their own, kept across
+ * restarts (install/lease_row_new.json: {"build","fails","next_try"}), never the build in use's row */
+static char *newrow_path(const TfPm *p) {
+  char *inst = p->dir ? tf_path_join(p->dir, "install") : NULL, *f = inst ? tf_path_join(inst, "lease_row_new.json") : NULL;
+  free(inst);
+  return f;
+}
+static long long newrow_next(TfPm *p, const char *build, int *fails) {
+  char *f = newrow_path(p), *text = NULL;
+  size_t n = 0;
+  TfJson *j = f && !tf_read_file(f, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  const char *b = tf_json_str(tf_json_get(j, "build"));
+  const TfJson *t = tf_json_get(j, "next_try"), *k = tf_json_get(j, "fails");
+  long long next = b && !strcmp(b, build) && t && t->type == TJ_NUM ? (long long)t->num : 0;
+  if (next > now_s() + 21600) next = now_s(); /* a clock that moved back */
+  if (fails) *fails = b && !strcmp(b, build) && k && k->type == TJ_NUM ? (int)k->num : 0;
+  tf_json_free(j);
+  free(text);
+  free(f);
+  return next;
+}
+static void newrow_failed(TfPm *p, const char *build, int retry_after) {
+  int fails = 0;
+  newrow_next(p, build, &fails);
+  long long wait = lease_step();
+  if (retry_after > wait) wait = retry_after;
+  char t[160];
+  const int n = snprintf(t, sizeof t, "{\"build\":\"%.40s\",\"fails\":%d,\"next_try\":%lld}\n", build, fails < 100 ? fails + 1 : 100, now_s() + wait);
+  char *f = newrow_path(p);
+  if (f) tf_write_file(f, t, (size_t)n);
+  free(f);
+}
+static void newrow_clear(TfPm *p) {
+  char *f = newrow_path(p);
+  if (f) remove(f);
+  free(f);
+}
+long long tf__pm_new_next_try(TfPm *p, const char *build) { return p && build ? newrow_next(p, build, NULL) : 0; }
+/* 44.5 item 1: the build in use's lease kept (its bytes on the disk, valid at the Core's clock) before any window. An
+ * install that an earlier SDK made has none (4.0.5 kept none): one lease attempt for it, within its row (18.4.7.3) and the
+ * floor (44.6 item 5), told to the Core only while the Core holds that build's lease. 0 when it is kept now, else -1 */
+int tf__pm_lease_keep(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build) {
+  if (!p || !build) return -1;
+  if (tf__pm_kept_valid(p, build)) return 0;
+  /* never inside a window or under a trial: its lease would replace the one the window or the trial put in the Core */
+  tf_mutex_lock(&p->lock);
+  const int busy = p->win_active || p->trial;
+  tf_mutex_unlock(&p->lock);
+  if (busy) return -1;
+  qlc_lease_status s;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  const int same = !strcmp(p->build, build);
+  tf_mutex_unlock(&p->lock);
+  if (s.stopped || p->route_off || (p->fails > 0 && p->next_try > now_s()) || (s.valid && same && good_recent(p, build))) return -1;
+  attempt_begin(p);
+  const unsigned seq0 = tf__http_answer(NULL, NULL);
+  t_stopped = 0;
+  t_retry_after = 0;
+  int rc = 0, renewed = 0;
+  t_keep = 1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!tf__ikey_cert(p->ik) || tf__ikey_cert_exp(p->ik) - now_s() < 3600) {
+      rc = tf__pm_attest(c, p);
+      if (rc) {
+        t_cause = rc == TF__ERR_NETWORK ? 1 : 5;
+        break;
+      }
+    }
+    rc = lease_once(c, p, manifest, mn, m, build, &renewed);
+    if (rc != 1) break;
+  }
+  if (rc == 1) rc = tf__fail(TF_ERR_SERVER_REJECTED, "the lease was refused twice");
+  const int cut = cut_by_close(c, rc);
+  if (!cut && (rc || !t_saved)) tf__client_count_lease(c, rc ? t_cause : 0); /* a kept-only answer: no lease obtained */
+  t_keep = 0;
+  const int asked = tf__http_answer(NULL, NULL) != seq0;
+  if (rc && !cut && (same || !s.has_lease))
+    attempt_ended(p, seq0, rc == TF__ERR_NETWORK ? TF_ERR_NEEDS_CONNECTION : TF_ERR_DOWNLOAD_FAILED, t_stopped);
+  attempt_done(p, !rc && !t_saved);
+  if (rc && !t_stopped && !cut && asked) row_failed(p, t_retry_after);
+  else if (t_stopped) row_ended(p);
+  tf__clear_error();
+  return tf__pm_kept_valid(p, build) ? 0 : -1;
+}
+/* contract 660664d (44.5 item 1): the build in use cannot be leased. Its lease has ended past any grace (the Core holds no
+ * valid lease of it and is not in its grace, its kept lease is not valid at the Core's clock) and its last lease attempt was
+ * refused or failed (an attempt that ended with no lease, a failure in its row, or the lease route off: a build the server
+ * no longer leases, 404 build_unknown, a refusal that is not a stop). Never after a stop: that is the key's (15.3) */
+int tf__pm_unleasable(TfPm *p, const char *build) {
+  if (!p || !build || tf__pm_kept_valid(p, build)) return 0;
+  qlc_lease_status s;
+  int64_t until = 0;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  const int same = !strcmp(p->build, build);
+  const int grace = qlc_lease_grace(p->core, &until) == 1;
+  const int tried = p->att_end > 0 || p->fails > 0 || p->route_off;
+  tf_mutex_unlock(&p->lock);
+  if (s.stopped || (same && (s.valid || grace))) return 0;
+  return tried;
+}
+/* 4.1.0 (44.3 item 3, 44.6 items 3 and 6): a new build's lease, for its trial or its window. The Core holds a valid one:
+ * nothing to do. Its kept lease is valid at the Core's clock: accepted again, with no request. Else, when `net`, one lease
+ * attempt (18.4.1, the answer's time first, 44.8), in its own row, never told to the Core (qlc_lease_attempt marks the lease
+ * the Core holds, the build in use's), never the build in use's row, failure counts or grace. 0 (with *accepted 1 when the
+ * Core accepted a lease of it here); TF__ERR_NOT_NOW with no request (no network allowed, the row's wait, the window ended);
+ * else the attempt's error, how its last request ended in *le */
+int tf__pm_lease_new(TfClient *c, TfPm *p, const char *manifest, size_t mn, const TfJson *m, const char *build, int net, int *accepted, TfLeaseEnd *le) {
+  memset(le, 0, sizeof *le);
+  *accepted = 0;
+  if (!p) return tf__fail(TF_ERR_STORAGE_FAILED, "no install key store");
+  qlc_lease_status s;
+  tf_mutex_lock(&p->lock);
+  qlc_tick(p->core, &s);
+  if (s.valid && !s.stopped && !strcmp(p->build, build)) {
+    tf_mutex_unlock(&p->lock);
+    *accepted = 1; /* the new build's lease is in the Core, however it got there: a not-now after it holds (44.6 item 2) */
+    return 0;
+  }
+  int rc = -1, refused_kept = 0;
+  const int ended = p->win_active && p->win_abort;
+  if (!s.stopped && !ended && kept_valid_locked(p, build)) {
+    rc = kept_restore(p, build);
+    if (!rc && p->win_active) p->win_other = 1;
+    refused_kept = rc != 0; /* valid on paper, refused by the Core: the floor does not hold (44.6 item 5) */
+  }
+  tf_mutex_unlock(&p->lock);
+  if (!rc) {
+    *accepted = 1;
+    return 0;
+  }
+  if (ended) return tf__fail(TF__ERR_NOT_NOW, "a take started: the window ended");
+  if (!net) return tf__fail(TF__ERR_NOT_NOW, "the new build's lease is neither held nor kept valid, and no request is made now");
+  if (p->route_off) {
+    le->http_status = 404;
+    snprintf(le->code, sizeof le->code, "%s", "not_found");
+    return off_cause(tf__fail(TF_ERR_MODEL_UNAVAILABLE, NULL), "lease", 404, "not_found");
+  }
+  if (newrow_next(p, build, NULL) > now_s()) return tf__fail(TF__ERR_NOT_NOW, "the new build's lease waits after a failed attempt (18.4.7.3)");
+  /* 44.6 item 5, the floor: no lease of the new build within 30 minutes of a good one (a lease the Core accepted); the one
+   * held for it is neither in the Core nor kept valid here, and a kept copy that could not be written is no reason to ask
+   * again */
+  if (!refused_kept && good_recent(p, build)) return tf__fail(TF__ERR_NOT_NOW, "the new build had a good lease less than 30 minutes ago (44.6 item 5)");
+  attempt_begin(p);
+  const unsigned seq0 = tf__http_answer(NULL, NULL);
+  t_newb = 1;
+  t_stopped = 0;
+  t_retry_after = 0;
+  memset(&t_le, 0, sizeof t_le);
+  int renewed = 0;
+  rc = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!tf__ikey_cert(p->ik) || tf__ikey_cert_exp(p->ik) - now_s() < 3600) {
+      rc = tf__pm_attest(c, p);
+      if (rc) {
+        t_cause = rc == TF__ERR_NETWORK ? 1 : 5;
+        snprintf(t_le.code, sizeof t_le.code, "%s", rc == TF__ERR_NETWORK ? "network" : "attest");
+        break;
+      }
+    }
+    rc = lease_once(c, p, manifest, mn, m, build, &renewed);
+    if (rc != 1) break;
+  }
+  t_newb = 0;
+  if (rc == 1) rc = tf__fail(TF_ERR_SERVER_REJECTED, "the lease was refused twice");
+  const int cut = cut_by_close(c, rc);
+  if (!cut && rc != TF__ERR_NOT_NOW) tf__client_count_lease(c, rc ? t_cause : 0); /* 17.8 lease: a request was made */
+  attempt_done(p, !rc && !t_saved);
+  *le = t_le;
+  le->stopped = t_stopped;
+  if (!rc) {
+    *accepted = 1;
+    tf_mutex_lock(&p->lock);
+    const int bad = !strcmp(p->kept_bad, build);
+    tf_mutex_unlock(&p->lock);
+    /* a lease whose kept copy could not be written is a failure that backs off (its row), never a success that asks again */
+    if (bad) newrow_failed(p, build, 0);
+    else newrow_clear(p);
+    return 0;
+  }
+  if (!cut && !t_stopped && rc != TF__ERR_NOT_NOW && tf__http_answer(NULL, NULL) != seq0) newrow_failed(p, build, t_retry_after);
   return rc;
 }
 
@@ -1008,6 +1764,10 @@ void tf__pm_tick(TfClient *c, const char *build_dir, const char *build) {
   tf_mutex_unlock(&p->lock);
   if (!build_dir || !build || !s.has_lease || s.stopped || p->route_off || !(s.refresh_due || !s.valid)) return;
   if (p->next_try && now_s() < p->next_try) return;
+  if (tf__pm_window_on(p)) return; /* 44.5: no lease swapped in under a window (it puts the build in use's back itself) */
+  /* 44.6 item 5: no lease is asked within TF_LEASE_FLOOR_S of a good one for the build while the one held is valid */
+  if (s.valid && good_recent(p, build)) return;
+  const int told = !strcmp(p->build, build); /* 44.6 item 6: an attempt for a build whose lease the Core does not hold is not told */
   char *mp = tf_path_join(build_dir, "manifest.json"), *text = NULL;
   size_t n = 0;
   TfJson *m = mp && !tf_read_file(mp, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
@@ -1030,9 +1790,9 @@ void tf__pm_tick(TfClient *c, const char *build_dir, const char *build) {
     /* 18.4.7.1: a background attempt that brought no lease is told to the Core too; 4.0.2: one the Client's close cancelled
      * is no attempt (read before attempt_done, which ends the close's wait) */
     cut = rc && rc != TF__ERR_NOT_AVAILABLE && cut_by_close(c, rc);
-    if (rc && rc != TF__ERR_NOT_AVAILABLE && !cut)
+    if (rc && rc != TF__ERR_NOT_AVAILABLE && !cut && told)
       attempt_ended(p, seq0, rc == TF__ERR_NETWORK ? TF_ERR_NEEDS_CONNECTION : rc == 1 ? TF_ERR_SERVER_REJECTED : TF_ERR_DOWNLOAD_FAILED, t_stopped);
-    attempt_done(p, !rc);
+    attempt_done(p, !rc && !t_saved);
     asked = tf__http_answer(NULL, NULL) != seq0;
   }
   if (cut) {
@@ -1062,11 +1822,21 @@ void tf__pm_tick(TfClient *c, const char *build_dir, const char *build) {
 }
 
 /* ------------------------------------------------------------------ install and open */
+int tf__pm_install_calls; /* tests: the installs asked (of the Core or the busy hook) */
+int tf__pm_install_fail_status, tf__pm_install_fail_detail; /* tests: qlc_install is not called and fails so (0: never) */
+static _Thread_local int t_inst_st, t_inst_d;
+int tf__pm_install_status(int *detail) {
+  if (detail) *detail = t_inst_d;
+  return t_inst_st;
+}
 int tf__pm_install(TfPm *p, const char *build_dir, const char *manifest, size_t mn, const char *decoded_path) {
   tf_mutex_lock(&p->lock);
+  tf__pm_install_calls++;
   tf__plat_set_build(p->plat, build_dir);
-  const int st = qlc_install(p->core, manifest, mn, decoded_path);
-  const int d = qlc_detail(p->core);
+  const int st = tf__pm_install_busy_test ? QLC_E_BUSY : tf__pm_install_fail_status ? tf__pm_install_fail_status : qlc_install(p->core, manifest, mn, decoded_path);
+  const int d = tf__pm_install_fail_status ? tf__pm_install_fail_detail : qlc_detail(p->core);
+  t_inst_st = st;
+  t_inst_d = st ? d : 0;
   tf_mutex_unlock(&p->lock);
   t_core_stage = "download"; /* a container the Core refuses at its install is the download's */
   const int rc = st ? tf__pm_error(st, d) : 0;
@@ -1074,6 +1844,16 @@ int tf__pm_install(TfPm *p, const char *build_dir, const char *manifest, size_t 
   return rc;
 }
 
+/* 4.1.0: the Core status and detail of this thread's last open that failed (0 after one that opened) */
+static _Thread_local int t_open_st, t_open_d;
+/* 44.6 item 4: detail 5 (build), 6 (key id) or 7 (model): the Core holds another build's lease */
+int tf__pm_open_lease_other(void) {
+  return t_open_st == QLC_E_LEASE && (t_open_d == QLC_D_LEASE_KEY_ID || t_open_d == QLC_D_LEASE_BUILD || t_open_d == QLC_D_LEASE_MODEL);
+}
+int tf__pm_open_detail(void) { return t_open_d; }
+int tf__pm_open_status(void) { return t_open_st; }
+void tf__pm_open_status_reset(void) { t_open_st = t_open_d = 0; }
+int tf__pm_open_calls; /* tests: the opens asked of the Core (or of the test hook) */
 qlc_model *tf__pm_open(TfPm *p, const char *build_dir, const char *manifest, size_t mn, const char *context, int threads, int rate, int pin) {
   qlc_open_options o = qlc_open_default_options();
   o.context = context;
@@ -1083,14 +1863,20 @@ qlc_model *tf__pm_open(TfPm *p, const char *build_dir, const char *manifest, siz
   int st = 0;
   tf_mutex_lock(&p->lock);
   tf__plat_set_build(p->plat, build_dir);
-  qlc_model *m = tf__pm_open_fail_status ? NULL : qlc_model_open(p->core, manifest, mn, &o, &st);
-  const int d = tf__pm_open_fail_status ? 0 : qlc_detail(p->core);
-  if (tf__pm_open_fail_status) st = tf__pm_open_fail_status;
+  tf__pm_open_calls++;
+  /* tests: the hook's status (and detail) instead of the Core's, for every open or, with fail_times, the next ones only */
+  const int sim = tf__pm_open_fail_status, sim_d = tf__pm_open_fail_detail;
+  if (sim && tf__pm_open_fail_times > 0 && --tf__pm_open_fail_times == 0) tf__pm_open_fail_status = tf__pm_open_fail_detail = 0;
+  qlc_model *m = sim ? NULL : qlc_model_open(p->core, manifest, mn, &o, &st);
+  const int d = sim ? sim_d : qlc_detail(p->core);
+  if (sim) st = sim;
   if (m) {
     p->open_models++;
     p->refs++;
   }
   tf_mutex_unlock(&p->lock);
+  t_open_st = m ? 0 : st;
+  t_open_d = m ? 0 : d;
   if (!m) {
     t_core_open = 1; /* 24.3: the open's status names the report's error_code */
     tf__pm_error(st, d);
@@ -1151,3 +1937,6 @@ void tf__pm_unlock(TfPm *p) { tf_mutex_unlock(&p->lock); }
 
 const char *tf__lease_test_base; /* tests: a stand-in server's base (http://127.0.0.1) is taken */
 int tf__pm_open_fail_status;     /* tests: qlc_model_open is not called and fails with this status (0: never) */
+int tf__pm_install_busy_test;    /* tests: qlc_install is not called and refuses as beside a model that reads the file */
+int tf__pm_open_fail_detail;     /* tests: the detail of that failure (qlc_detail's) */
+int tf__pm_open_fail_times;      /* tests: 0 every open fails so; n: the next n opens, then the hook is off */

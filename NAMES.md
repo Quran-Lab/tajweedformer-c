@@ -7,10 +7,13 @@ library exports exactly these functions (`src/tf/tajweedformer.def`, `src/tf/taj
 same concepts as the Android, Apple and web SDKs: Client, Model, Session, Heads, Backend. 4.0 adds
 `TfRecitedOutcome`, `TfRecitedAyah` and `tf_session_report_recited_outcome`, and for the ask of section 20
 (`SHARE_ASK_40.md`) `TfAskKind` (the sheet or the card), `tf_sharing_shown` and `tf_sharing_open`. 4.0.1 adds `TfClientOptionsExt` and
-`tf_client_create2` (`APP_VERSION_40.md` 27.4), and 4.0.2 `TfErrorCause` and `tf_last_error_cause`. Nothing public reads, writes or names a
-model file, a key or a path of one.
+`tf_client_create2` (`APP_VERSION_40.md` 27.4), and 4.0.2 `TfErrorCause` and `tf_last_error_cause`. 4.1.0 adds the
+records of the reference pack, with the names of contract `REFERENCE_FULL.md` 43.6: `TfReferenceUnitFlags`,
+`TfReferenceMadd`, `TfReferenceForm`, `TfReferenceWord`, `TfReferenceWords`, `TfReferenceCrossAyah`, `tf_reference_words`,
+`tf_reference_cross_ayah` and `tf_reference_names`. Nothing public reads, writes or names a model file, a key or a path
+of one.
 
-## Types (30)
+## Types (36)
 
 | Type | Kind |
 | --- | --- |
@@ -38,6 +41,12 @@ model file, a key or a path of one.
 | `TfCalibration` | struct |
 | `TfReference` | opaque handle |
 | `TfUnits` | struct |
+| `TfReferenceUnitFlags` | struct |
+| `TfReferenceMadd` | struct |
+| `TfReferenceForm` | struct |
+| `TfReferenceWord` | struct |
+| `TfReferenceWords` | struct |
+| `TfReferenceCrossAyah` | struct |
 | `TfClip` | struct |
 | `TfSession` | opaque handle |
 | `TfSessionOptions` | struct |
@@ -45,7 +54,7 @@ model file, a key or a path of one.
 | `TfRecitedAyah` | struct |
 | `TfSharing` | struct |
 
-## Functions (71)
+## Functions (74)
 
 ### Errors
 
@@ -105,6 +114,9 @@ int tf_model_backend(const TfModel *m, TfBackend *out);
 int tf_reference_is_downloaded(const TfReference *r);
 int tf_reference_fetch(TfReference *r);
 int tf_reference_units(TfReference *r, int surah, int ayah, TfUnits *out);
+int tf_reference_words(TfReference *r, int surah, int ayah, TfReferenceWords *out);
+int tf_reference_cross_ayah(TfReference *r, int surah, int ayah, TfReferenceCrossAyah *out);
+int tf_reference_names(TfReference *r, const char *const **names, int *count);
 ```
 
 ### Session

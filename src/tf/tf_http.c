@@ -9,7 +9,13 @@
  * - stall_ms: it ends when NO BYTE of the answer arrives for that long, and has no limit on its whole time, so a
  *   slow link that keeps delivering is never cut. What measures it is said at each transport below.
  * - conn: it goes on a connection that is kept for the whole download (TfHttpConn).
- * - on that connection HTTP/2 is asked for (WinHTTP: HTTP/3 too), and the answer says which protocol it came on. */
+ * - on that connection HTTP/2 is asked for (WinHTTP: HTTP/3 too), and the answer says which protocol it came on.
+ *
+ * 4.0.5 (plan A2): an API request goes on its Client's pool (TfHttpPool): the connection of an earlier request to the
+ * same host is used again, with HTTP/2 asked for, as the download's kept connection is. Until 4.0.5 each API request
+ * opened its own session (WinHTTP, on HTTP/1.1) or curl handle and closed it, so every call paid a name lookup, TCP
+ * and TLS: about three round trips where one does. Each answer also says whether its request opened a connection, how
+ * long that took and how long the whole request took (API_40.md 37.3). */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -38,9 +44,11 @@ void tf_http_response_free(TfHttpResponse *r) {
  * error name and its code as text, never its message): no connection, a timeout or stall, a cancel, or an answer
  * that was not the one asked for. A test's transport leaves it at "no connection". */
 static _Thread_local int t_fail_kind;
+static _Thread_local long t_fail_code_n; /* 4.0.5: the transport's code as a number (34.9.1's classes) */
 static _Thread_local char t_fail_name[48], t_fail_code[16];
 void tf__http_note(int kind, const char *name, long code) {
   t_fail_kind = kind;
+  t_fail_code_n = code;
   snprintf(t_fail_name, sizeof t_fail_name, "%s", name ? name : "");
   if (code) snprintf(t_fail_code, sizeof t_fail_code, "%ld", code);
   else t_fail_code[0] = 0;
@@ -95,8 +103,9 @@ static void keep_header(TfHttpResponse *r, const char *line, size_t n) {
   } else if (HN("content-range") && vn > 6 && !_tf_strnicmp(v, "bytes ", 6)) {
     /* bytes S-E/T (a 416 has a star in the place of S-E): the first byte of the body in the file, and the
      * file's size */
-    const char *sl = memchr(v, '/', vn);
+    const char *sl = memchr(v, '/', vn), *dash = memchr(v, '-', vn);
     r->range_start = v[6] >= '0' && v[6] <= '9' ? atoll(v + 6) : -1;
+    r->range_end = dash && (!sl || dash < sl) && dash + 1 < v + vn && dash[1] >= '0' && dash[1] <= '9' ? atoll(dash + 1) : -1;
     r->range_total = sl && sl + 1 < v + vn && sl[1] >= '0' && sl[1] <= '9' ? atoll(sl + 1) : -1;
   }
 #undef HN
@@ -121,14 +130,39 @@ int _tf_strnicmp(const char *a, const char *b, size_t n) {
 static int open_download(const TfHttpRequest *q, int status, FILE **f) {
   *f = NULL;
   if (!q->download_file || (status != 200 && status != 206)) return 0;
-  if (status == 200 && q->range_from > 0 && q->download_whole) *f = fopen(q->download_whole, "wb");
-  else *f = fopen(q->download_file, status == 206 && q->range_from > 0 ? "ab" : "wb");
+  if (status == 200 && (q->range_from > 0 || q->range_to > 0) && q->download_whole) {
+    *f = fopen(q->download_whole, "wb");
+  } else if (status == 206 && (q->range_from > 0 || q->range_to > 0)) {
+    /* 4.0.5: written in place from the range's first byte (before 4.0.5 appended: the same while the file ended there).
+     * Another request of the file (SPLIT_40.md) may have written past it, and those bytes stay */
+    *f = fopen(q->download_file, "r+b");
+    if (!*f) *f = fopen(q->download_file, "w+b");
+#ifdef _WIN32
+    if (*f && _fseeki64(*f, q->range_from, SEEK_SET)) {
+#else
+    if (*f && fseeko(*f, (off_t)q->range_from, SEEK_SET)) {
+#endif
+      fclose(*f);
+      *f = NULL;
+    }
+  } else {
+    *f = fopen(q->download_file, "wb");
+  }
   return *f ? 1 : -1;
 }
 /* how many bytes of body the file of a download may take, -1 for no limit (download_size) */
 static long long download_cap(const TfHttpRequest *q, int status) {
   if (!q->download_file || q->download_size <= 0 || (status != 200 && status != 206)) return -1;
-  return status == 206 ? q->download_size - q->range_from : q->download_size;
+  if (status == 206) return (q->range_to > 0 ? q->range_to : q->download_size) - q->range_from;
+  return q->download_size;
+}
+/* 4.0.5 (SPLIT_40.md 35.6): of `got` bytes that would be written at the file's byte `at`, how many may be (the rest is past
+ * the request's stop); -1 when the request has no stop */
+static long long stop_room(const TfHttpRequest *q, long long at, long long got) {
+  if (!q->stop_at) return -1;
+  const long long stop = *q->stop_at;
+  if (stop < 0) return -1;
+  return stop <= at ? 0 : stop - at < got ? stop - at : got;
 }
 
 /* resolving and sending a model request: 30 s each (the stall limit is about the answer) */
@@ -174,6 +208,50 @@ void tf__http_conn_close(TfHttpConn *k) {
   free(k);
 }
 
+/* 4.0.5: the API's pool on WinHTTP. One session for the Client, made at its first request with HTTP/2 (and HTTP/3) asked
+ * for; WinHTTP keeps the connections of a session and puts a request on an idle one to the same server. A connection
+ * handle per host is kept beside it (a host name and port; WinHttpConnect opens nothing on the network). Requests of
+ * several threads go on the same session at once: WinHTTP is made for that. */
+#define TF_POOL_HOSTS 8
+struct TfHttpPool {
+  SRWLOCK lock;
+  HINTERNET ses;
+  char proxy[160]; /* the test proxy the session was made with ("" for the system's) */
+  struct {
+    wchar_t host[256];
+    INTERNET_PORT port;
+    HINTERNET con;
+  } h[TF_POOL_HOSTS];
+  int n;
+};
+TfHttpPool *tf__http_pool_new(void) {
+  TfHttpPool *p = (TfHttpPool *)calloc(1, sizeof *p);
+  if (p) InitializeSRWLock(&p->lock);
+  return p;
+}
+void tf__http_pool_free(TfHttpPool *p) {
+  if (!p) return;
+  for (int i = 0; i < p->n; ++i)
+    if (p->h[i].con) WinHttpCloseHandle(p->h[i].con);
+  if (p->ses) WinHttpCloseHandle(p->ses);
+  free(p);
+}
+/* 37.3, the WinHTTP row: a request that reports CONNECTING_TO_SERVER opened a connection (its time from RESOLVING_NAME,
+ * or from CONNECTING_TO_SERVER without a lookup, to SENDING_REQUEST); one that reports SENDING_REQUEST alone went on a
+ * connection already open; one that reports neither says nothing (some systems give no callbacks) */
+typedef struct {
+  double resolving, connecting, sending;
+} ConnNote;
+static void CALLBACK conn_callback(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD n) {
+  (void)h, (void)info, (void)n;
+  ConnNote *c = (ConnNote *)ctx;
+  if (!c) return;
+  const double now = tf__now_s();
+  if (status == WINHTTP_CALLBACK_STATUS_RESOLVING_NAME && c->resolving <= 0) c->resolving = now;
+  else if (status == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER && c->connecting <= 0) c->connecting = now;
+  else if (status == WINHTTP_CALLBACK_STATUS_SENDING_REQUEST && c->sending <= 0) c->sending = now;
+}
+
 static wchar_t *widen(const char *s) {
   const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
   wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(n > 0 ? n : 1));
@@ -213,6 +291,7 @@ static HINTERNET open_session(int newer) {
 typedef struct {
   HINTERNET h;
   volatile int *cancel; /* may be NULL: a slot for the headers' bound alone */
+  volatile int *cancel2; /* 4.0.5: the request's own flag beside the call's */
   double head_by;       /* 4.0.1 (28.3 item 6): tf__now_s by which the headers must be in; 0 for none (or they are) */
   int head_late;        /* the watchdog closed the handle for it */
 } CancelSlot;
@@ -250,16 +329,17 @@ static DWORD WINAPI watchdog(LPVOID p) {
   }
 }
 /* the request's slot: its index; -1 when it is cancelled already; -2 when every slot is taken (no cancel, no bound) */
-static int slot_add(HINTERNET h, volatile int *cancel, double head_by) {
+static int slot_add(HINTERNET h, volatile int *cancel, volatile int *cancel2, double head_by) {
   int at = -2;
   AcquireSRWLockExclusive(&g_slot_lock);
-  if (cancel && *cancel) {
+  if ((cancel && *cancel) || (cancel2 && *cancel2)) {
     at = -1;
   } else {
     for (int i = 0; i < 32; ++i)
       if (!g_slots[i].h && !g_slots[i].head_late) {
         g_slots[i].h = h;
         g_slots[i].cancel = cancel;
+        g_slots[i].cancel2 = cancel2;
         g_slots[i].head_by = head_by;
         at = i;
         break;
@@ -295,6 +375,7 @@ static int slot_remove(int at) {
   const int mine = g_slots[at].h != NULL;
   g_slots[at].h = NULL;
   g_slots[at].cancel = NULL;
+  g_slots[at].cancel2 = NULL;
   g_slots[at].head_by = 0;
   g_slots[at].head_late = 0;
   ReleaseSRWLockExclusive(&g_slot_lock);
@@ -305,7 +386,7 @@ void tf__http_cancel(volatile int *flag) {
   AcquireSRWLockExclusive(&g_slot_lock);
   *flag = 1;
   for (int i = 0; i < 32; ++i)
-    if (g_slots[i].h && g_slots[i].cancel == flag) {
+    if (g_slots[i].h && (g_slots[i].cancel == flag || g_slots[i].cancel2 == flag)) {
       WinHttpCloseHandle(g_slots[i].h);
       g_slots[i].h = NULL;
     }
@@ -328,7 +409,7 @@ static const char *winhttp_name(DWORD e) {
 /* why a WinHTTP call failed, as the thread's error: a cancel, a stall, or the system's code */
 static int fail_winhttp(const TfHttpRequest *q, const char *what) {
   const DWORD e = GetLastError();
-  if (q->cancel && *q->cancel) {
+  if ((q->cancel && *q->cancel) || (q->cancel2 && *q->cancel2)) {
     tf__http_note(TF__FAIL_CANCELLED, "ERROR_WINHTTP_OPERATION_CANCELLED", 0);
     return tf__fail(TF__ERR_NETWORK, "cancelled");
   }
@@ -340,6 +421,9 @@ static int fail_winhttp(const TfHttpRequest *q, const char *what) {
 static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   int rc = -1, slot = -1;
   TfHttpConn *k = q->conn;
+  TfHttpPool *pool = k ? NULL : q->pool;
+  ConnNote cn;
+  memset(&cn, 0, sizeof cn);
   HINTERNET ses = NULL, con = NULL, req = NULL;
   wchar_t *wurl = widen(q->url), *wmethod = widen(q->method ? q->method : "GET");
   FILE *down = NULL;
@@ -378,6 +462,36 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     }
     ses = k->ses;
     con = k->con;
+  } else if (pool) {
+    /* 4.0.5: the Client's session and its connection handle for this host, made by the first request to it */
+    const char *px = tf__http_proxy && *tf__http_proxy ? tf__http_proxy : "";
+    AcquireSRWLockExclusive(&pool->lock);
+    if (pool->ses && strcmp(pool->proxy, px)) { /* a test changed its proxy: a session of its own for it */
+      for (int i = 0; i < pool->n; ++i)
+        if (pool->h[i].con) WinHttpCloseHandle(pool->h[i].con);
+      WinHttpCloseHandle(pool->ses);
+      pool->ses = NULL;
+      pool->n = 0;
+    }
+    if (!pool->ses) {
+      pool->ses = open_session(1);
+      snprintf(pool->proxy, sizeof pool->proxy, "%s", px);
+    }
+    int at = -1;
+    for (int i = 0; i < pool->n && at < 0; ++i)
+      if (pool->h[i].port == uc.nPort && !wcscmp(pool->h[i].host, host)) at = i;
+    if (at < 0 && pool->ses) {
+      /* more hosts than the pool keeps (a config names at most 8 a role): the last one's handle is replaced */
+      at = pool->n < TF_POOL_HOSTS ? pool->n++ : TF_POOL_HOSTS - 1;
+      if (pool->h[at].con) WinHttpCloseHandle(pool->h[at].con);
+      pool->h[at].con = WinHttpConnect(pool->ses, host, uc.nPort, 0);
+      wcsncpy(pool->h[at].host, host, 255);
+      pool->h[at].host[255] = 0;
+      pool->h[at].port = uc.nPort;
+    }
+    ses = pool->ses;
+    con = at >= 0 ? pool->h[at].con : NULL;
+    ReleaseSRWLockExclusive(&pool->lock);
   } else {
     ses = open_session(0);
     con = ses ? WinHttpConnect(ses, host, uc.nPort, 0) : NULL;
@@ -417,9 +531,9 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     const int to = (q->timeout_s > 0 ? q->timeout_s : 60) * 1000;
     WinHttpSetTimeouts(req, to, to < TF_HTTP_CONNECT_MS ? to : TF_HTTP_CONNECT_MS, to, to);
   }
-  if (q->cancel || q->head_ms > 0) {
+  if (q->cancel || q->cancel2 || q->head_ms > 0) {
     /* 4.0.1 (28.3 item 6): the headers within head_ms of the request's start, whatever stage it stalls in */
-    slot = slot_add(req, q->cancel, q->head_ms > 0 ? tf__now_s() + q->head_ms / 1000.0 : 0);
+    slot = slot_add(req, q->cancel, q->cancel2, q->head_ms > 0 ? tf__now_s() + q->head_ms / 1000.0 : 0);
     if (slot == -1) {
       tf__fail(TF__ERR_NETWORK, "cancelled");
       goto done;
@@ -430,7 +544,13 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     if (w) WinHttpAddRequestHeaders(req, w, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     free(w);
   }
-  if (q->range_from > 0) {
+  if (q->range_to > 0) {
+    /* 4.0.5 (SPLIT_40.md): a bounded range, never with If-Range */
+    wchar_t rh[80];
+    _snwprintf(rh, 80, L"Range: bytes=%lld-%lld", q->range_from, q->range_to - 1);
+    rh[79] = 0;
+    WinHttpAddRequestHeaders(req, rh, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+  } else if (q->range_from > 0) {
     wchar_t rh[64];
     _snwprintf(rh, 64, L"Range: bytes=%lld-", q->range_from);
     rh[63] = 0;
@@ -452,6 +572,14 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     }
     body = upbuf;
   }
+  {
+    /* 37.3: whether the request opens a connection, from the status callback (synchronous: on this thread) */
+    DWORD_PTR ctx = (DWORD_PTR)&cn;
+    if (WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx, sizeof ctx))
+      WinHttpSetStatusCallback(req, conn_callback,
+                               WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER | WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
+  }
+  const double t_send = tf__now_s();
   if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body, (DWORD)body_n, (DWORD)body_n, 0) ||
       !WinHttpReceiveResponse(req, NULL)) {
     if (slot_head_late(slot)) {
@@ -464,6 +592,13 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     goto done;
   }
   slot_head_done(slot);
+  if (cn.connecting > 0) {
+    r->conn_new = 1;
+    const double from = cn.resolving > 0 ? cn.resolving : cn.connecting;
+    r->connect_ms = cn.sending > from ? (cn.sending - from) * 1000.0 : -1;
+  } else if (cn.sending > 0) {
+    r->conn_new = 0;
+  }
   DWORD st = 0, sz = sizeof st;
   WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
                       WINHTTP_NO_HEADER_INDEX);
@@ -512,6 +647,7 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   tf_buf_init(&b);
   long long got_all = 0, in_file = 0;
   const long long cap = download_cap(q, r->status);
+  const long long base = r->status == 206 ? q->range_from : 0; /* the file's byte the body starts at */
   for (;;) {
     DWORD avail = 0;
     if (!WinHttpQueryDataAvailable(req, &avail)) {
@@ -531,6 +667,22 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     if (!got) break;
     got_all += got;
     if (to_file) {
+      /* 4.0.5: the request's stop (SPLIT_40.md 35.6): what is past it is discarded, and the request ends there */
+      const long long room = stop_room(q, base + in_file, (long long)got);
+      if (room >= 0 && room < (long long)got) {
+        const DWORD keep = (DWORD)room;
+        if (keep && fwrite(buf, 1, keep, down) != keep) {
+          tf_buf_free(&b);
+          tf__fail(TF__ERR_IO, "writing the download failed");
+          goto done;
+        }
+        in_file += keep;
+        if (keep && q->on_data) q->on_data(q->bytes_user, buf, (size_t)keep);
+        if (keep && q->on_bytes) q->on_bytes(q->bytes_user, (long long)keep);
+        r->wasted += (long long)got - room;
+        r->cut = 1;
+        break;
+      }
       /* a body that runs past the file's size is cut off there, and the request has failed */
       const int past = cap >= 0 && in_file + (long long)got > cap;
       const DWORD take = past ? (DWORD)(cap - in_file) : got;
@@ -554,19 +706,20 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   }
   /* WinHTTP reports a connection the server closed in the middle of the body as the end of the body. The length
    * the headers named says otherwise (before 3.1.3 the short body was taken for the whole answer). */
-  if (r->content_length > got_all && r->status != 204 && r->status != 304 && strcmp(q->method ? q->method : "GET", "HEAD")) {
+  if (!r->cut && r->content_length > got_all && r->status != 204 && r->status != 304 && strcmp(q->method ? q->method : "GET", "HEAD")) {
     tf_buf_free(&b);
     tf__fail(TF__ERR_NETWORK, "the connection ended after %lld of %lld bytes", got_all, r->content_length);
     goto done;
   }
   r->body_n = b.n;
   r->body = tf_buf_take(&b);
+  r->total_ms = (tf__now_s() - t_send) * 1000.0;
   rc = 0;
 done:
   if (down) fclose(down);
   free(upbuf);
   if (req && (slot < 0 || slot_remove(slot))) WinHttpCloseHandle(req);
-  if (!k) {
+  if (!k && !pool) {
     if (con) WinHttpCloseHandle(con);
     if (ses) WinHttpCloseHandle(ses);
   }
@@ -588,6 +741,76 @@ void tf__http_conn_close(TfHttpConn *k) {
   free(k);
 }
 
+/* 4.0.5: the API's pool on libcurl. An easy handle keeps its connections (and its name lookups and TLS sessions) when it
+ * is reset, so a handle that served a host goes back to that host's shelf and the next request to it takes it, and
+ * with it the open connection. One request uses a handle at a time; a request that finds no idle handle for its host
+ * makes one (a new connection), which then joins the shelf, at most TF_HTTP_POOL_IDLE a host.
+ * Tried and rejected: one handle per host behind a lock (a lease would wait behind a 30 s telemetry send), and a
+ * share object holding the connection cache (CURL_LOCK_DATA_CONNECT: libcurl does not support sharing connections
+ * between threads that run transfers at once). */
+#include <pthread.h>
+#define TF_POOL_HOSTS 8
+struct TfHttpPool {
+  pthread_mutex_t lock;
+  struct {
+    char origin[320]; /* scheme://host:port */
+    CURL *idle[TF_HTTP_POOL_IDLE];
+    int n;
+  } h[TF_POOL_HOSTS];
+  int n;
+};
+TfHttpPool *tf__http_pool_new(void) {
+  TfHttpPool *p = (TfHttpPool *)calloc(1, sizeof *p);
+  if (p) pthread_mutex_init(&p->lock, NULL);
+  return p;
+}
+void tf__http_pool_free(TfHttpPool *p) {
+  if (!p) return;
+  for (int i = 0; i < p->n; ++i)
+    for (int k = 0; k < p->h[i].n; ++k) curl_easy_cleanup(p->h[i].idle[k]);
+  pthread_mutex_destroy(&p->lock);
+  free(p);
+}
+/* the URL's scheme, host and port (the shelf a handle belongs to) */
+static void origin_of_url(const char *url, char out[320]) {
+  const char *a = strstr(url, "://");
+  const char *e = a ? strchr(a + 3, '/') : NULL;
+  const size_t n = e ? (size_t)(e - url) : strlen(url);
+  snprintf(out, 320, "%.*s", (int)(n < 319 ? n : 319), url);
+}
+static CURL *pool_take(TfHttpPool *p, const char *url) {
+  char o[320];
+  origin_of_url(url, o);
+  CURL *h = NULL;
+  pthread_mutex_lock(&p->lock);
+  for (int i = 0; i < p->n && !h; ++i)
+    if (!strcmp(p->h[i].origin, o) && p->h[i].n > 0) h = p->h[i].idle[--p->h[i].n];
+  pthread_mutex_unlock(&p->lock);
+  return h;
+}
+/* a handle back on its host's shelf (reset: no option of the request that used it is left in it); 0 when the shelf is
+ * full and the caller cleans it up */
+static int pool_give(TfHttpPool *p, const char *url, CURL *h) {
+  char o[320];
+  origin_of_url(url, o);
+  int kept = 0;
+  pthread_mutex_lock(&p->lock);
+  int at = -1;
+  for (int i = 0; i < p->n && at < 0; ++i)
+    if (!strcmp(p->h[i].origin, o)) at = i;
+  if (at < 0 && p->n < TF_POOL_HOSTS) {
+    at = p->n++;
+    snprintf(p->h[at].origin, sizeof p->h[at].origin, "%s", o);
+    p->h[at].n = 0;
+  }
+  if (at >= 0 && p->h[at].n < TF_HTTP_POOL_IDLE) {
+    p->h[at].idle[p->h[at].n++] = h;
+    kept = 1;
+  }
+  pthread_mutex_unlock(&p->lock);
+  return kept;
+}
+
 typedef struct {
   TfBuf body;
   FILE *file;
@@ -601,6 +824,8 @@ typedef struct {
   int too_long;       /* the body ran past the file's size: cut off there */
   long long cap, in_file; /* how many bytes the file may take (-1: no limit), and has taken */
   int stalled;        /* the stall limit ended the transfer */
+  int cut;            /* 4.0.5: the request reached its stop_at */
+  long long wasted;   /* and discarded this many bytes past it */
   int head_late;      /* 4.0.1: no byte of the answer within the request's head_ms */
   int answering;      /* the request is on its way: the stall clock runs */
   double start, last; /* when the transfer began; when the last byte of the answer arrived (tf__now_s) */
@@ -643,6 +868,20 @@ static size_t on_body(char *p, size_t s, size_t n, void *u) {
   on_status(c);
   if (c->io_failed || c->refused) return 0; /* ends the transfer */
   if (c->file) {
+    /* 4.0.5: the request's stop (SPLIT_40.md 35.6): what is past it is discarded, and the request ends there */
+    const long long base = c->r->status == 206 ? c->q->range_from : 0;
+    const long long room = stop_room(c->q, base + c->in_file, (long long)(s * n));
+    if (room >= 0 && room < (long long)(s * n)) {
+      const size_t keep = (size_t)room;
+      const size_t w = keep ? fwrite(p, 1, keep, c->file) : 0;
+      c->in_file += (long long)w;
+      if (w && c->q->on_data) c->q->on_data(c->q->bytes_user, p, w);
+      if (w && c->q->on_bytes) c->q->on_bytes(c->q->bytes_user, (long long)w);
+      if (w != keep) c->io_failed = 1;
+      c->wasted += (long long)(s * n - keep);
+      c->cut = 1;
+      return 0; /* ends the transfer */
+    }
     /* a body that runs past the file's size is cut off there, and the request has failed */
     size_t take = s * n;
     if (c->cap >= 0 && c->in_file + (long long)take > c->cap) {
@@ -668,6 +907,7 @@ static int on_progress(void *u, curl_off_t a, curl_off_t b, curl_off_t c2, curl_
   (void)a, (void)b, (void)c2, (void)d;
   CurlCtx *c = (CurlCtx *)u;
   if (c->q->cancel && __atomic_load_n(c->q->cancel, __ATOMIC_SEQ_CST)) return 1;
+  if (c->q->cancel2 && __atomic_load_n(c->q->cancel2, __ATOMIC_SEQ_CST)) return 1;
   /* 4.0.1 (28.3 item 6): the answer's first byte within head_ms of the start (the connect, TLS and a proxy have the
    * connect timeout's 5 s inside it) */
   if (c->q->head_ms > 0 && !c->got_byte && (tf__now_s() - c->start) * 1000.0 > c->q->head_ms) {
@@ -704,6 +944,7 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     inited = 1;
   }
   TfHttpConn *k = q->conn;
+  TfHttpPool *pool = k ? NULL : q->pool;
   CURL *h = NULL;
   if (k) {
     /* the kept connection: the handle of the first request, with its options set anew for each one (a reset
@@ -715,6 +956,8 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
       if (k->h) tf__http_opened++;
     }
     h = k->h;
+  } else if (pool && (h = pool_take(pool, q->url)) != NULL) {
+    /* 4.0.5: an idle handle of the Client's pool for this host, with its open connection */
   } else {
     h = curl_easy_init();
     if (h) tf__http_opened++;
@@ -732,7 +975,7 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   for (const char *const *x = q->headers; x && *x; ++x) hs = curl_slist_append(hs, *x);
   hs = curl_slist_append(hs, "Expect:");
   char cond[128];
-  if (q->range_from > 0 && q->if_range && *q->if_range) {
+  if (q->range_from > 0 && q->range_to <= 0 && q->if_range && *q->if_range) {
     snprintf(cond, sizeof cond, "If-Range: %s", q->if_range);
     hs = curl_slist_append(hs, cond);
   }
@@ -767,15 +1010,19 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   curl_easy_setopt(h, CURLOPT_HEADERDATA, &c);
   curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_body);
   curl_easy_setopt(h, CURLOPT_WRITEDATA, &c);
-  if (q->cancel || q->stall_ms > 0 || q->head_ms > 0) { /* 4.0.1: the headers' bound is checked there too */
+  if (q->cancel || q->cancel2 || q->stall_ms > 0 || q->head_ms > 0) { /* 4.0.1: the headers' bound is checked there too */
     curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress);
     curl_easy_setopt(h, CURLOPT_XFERINFODATA, &c);
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
   }
 #if LIBCURL_VERSION_NUM >= 0x072f00 /* CURL_HTTP_VERSION_2TLS: 7.47.0 */
   /* HTTP/2 over TLS where this libcurl has it; one built without it refuses the option and stays on HTTP/1.1 */
-  if (k) curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+  if (k || pool) curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
 #endif
+  /* 4.0.5: a kept connection is probed while idle, so one a middlebox dropped is found before a request needs it (libcurl
+   * also checks a connection before it uses it again, and sends a request again on a new one when a reused connection
+   * dies before any byte of the answer) */
+  if (k || pool) curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
   const char *method = q->method ? q->method : "GET";
   if (q->upload_file) {
     if (tf_read_file(q->upload_file, &upbuf, &up_n)) {
@@ -789,7 +1036,11 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, upbuf ? upbuf : (q->body ? (const char *)q->body : ""));
     curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)(upbuf ? up_n : q->body_n));
   }
-  if (q->range_from > 0) {
+  if (q->range_to > 0) {
+    char rg[64]; /* 4.0.5 (SPLIT_40.md): a bounded range, never with If-Range */
+    snprintf(rg, sizeof rg, "%lld-%lld", q->range_from, q->range_to - 1);
+    curl_easy_setopt(h, CURLOPT_RANGE, rg);
+  } else if (q->range_from > 0) {
     char rg[48];
     snprintf(rg, sizeof rg, "%lld-", q->range_from);
     curl_easy_setopt(h, CURLOPT_RANGE, rg);
@@ -800,15 +1051,52 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
   if (cc == CURLE_OK) on_status(&c);
   r->status = (int)code;
+  /* 37.3, the libcurl row: NUM_CONNECTS above 0 opened a connection, whose time is APPCONNECT_TIME (TLS done, from the
+   * start: the name lookup and TCP inside it), or CONNECT_TIME without TLS; TOTAL_TIME the whole request. Only for a
+   * request that got a status: one without has no connection to count */
+  if (code > 0) {
+    long nc = 0;
+    curl_easy_getinfo(h, CURLINFO_NUM_CONNECTS, &nc);
+    r->conn_new = nc > 0;
+#if LIBCURL_VERSION_NUM >= 0x073d00 /* the _T timings in microseconds: 7.61.0 */
+    curl_off_t app = 0, con = 0, tot = 0;
+    curl_easy_getinfo(h, CURLINFO_APPCONNECT_TIME_T, &app);
+    curl_easy_getinfo(h, CURLINFO_CONNECT_TIME_T, &con);
+    curl_easy_getinfo(h, CURLINFO_TOTAL_TIME_T, &tot);
+    if (nc > 0) r->connect_ms = (app > 0 ? (double)app : (double)con) / 1000.0;
+    if (cc == CURLE_OK) r->total_ms = (double)tot / 1000.0;
+#else
+    double app = 0, con = 0, tot = 0;
+    curl_easy_getinfo(h, CURLINFO_APPCONNECT_TIME, &app);
+    curl_easy_getinfo(h, CURLINFO_CONNECT_TIME, &con);
+    curl_easy_getinfo(h, CURLINFO_TOTAL_TIME, &tot);
+    if (nc > 0) r->connect_ms = (app > 0 ? app : con) * 1000.0;
+    if (cc == CURLE_OK) r->total_ms = tot * 1000.0;
+#endif
+  }
   if (c.file) fclose(c.file);
   curl_slist_free_all(hs);
   /* the options above point into this call's stack: a kept handle is not left with them */
-  if (k) curl_easy_reset(h);
-  else curl_easy_cleanup(h);
+  if (k) {
+    curl_easy_reset(h);
+  } else if (pool) {
+    curl_easy_reset(h);
+    if (!pool_give(pool, q->url, h)) curl_easy_cleanup(h);
+  } else {
+    curl_easy_cleanup(h);
+  }
   free(upbuf);
   if (c.io_failed) {
     tf_buf_free(&c.body);
     return tf__fail(TF__ERR_IO, "cannot write the download");
+  }
+  r->wasted = c.wasted;
+  if (c.cut) {
+    /* the request reached its stop (SPLIT_40.md 35.6): it ends there, done; what it brought past the stop is wasted */
+    r->cut = 1;
+    r->body_n = c.body.n;
+    r->body = tf_buf_take(&c.body);
+    return 0;
   }
   if (c.refused || c.too_long) {
     tf_buf_free(&c.body);
@@ -818,7 +1106,7 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
   }
   if (cc != CURLE_OK) {
     tf_buf_free(&c.body);
-    if (q->cancel && __atomic_load_n(q->cancel, __ATOMIC_SEQ_CST)) {
+    if ((q->cancel && __atomic_load_n(q->cancel, __ATOMIC_SEQ_CST)) || (q->cancel2 && __atomic_load_n(q->cancel2, __ATOMIC_SEQ_CST))) {
       tf__http_note(TF__FAIL_CANCELLED, "CURLE_ABORTED_BY_CALLBACK", (long)cc);
       return tf__fail(TF__ERR_NETWORK, "cancelled");
     }
@@ -833,9 +1121,14 @@ static int http_native(const TfHttpRequest *q, TfHttpResponse *r) {
 }
 #endif
 
-int tf__http_native(const TfHttpRequest *q, TfHttpResponse *r) {
+static void response_init(TfHttpResponse *r) {
   memset(r, 0, sizeof *r);
-  r->content_length = r->range_start = r->range_total = -1;
+  r->content_length = r->range_start = r->range_total = r->range_end = -1;
+  r->conn_new = -1;
+  r->connect_ms = r->total_ms = -1;
+}
+int tf__http_native(const TfHttpRequest *q, TfHttpResponse *r) {
+  response_init(r);
   return http_native(q, r);
 }
 /* 18.4.7.1: the answer the last request of this thread got (tf_lease.c reads how a lease attempt ended): its status,
@@ -866,6 +1159,7 @@ void tf__http_answer_none(void) {
  * hosts (tf_endpoints.c) ends as the answer it was taken on, or, when every host was unreachable, as the first host's */
 void tf__http_state_save(TfHttpState *s) {
   s->kind = t_fail_kind;
+  s->code_n = t_fail_code_n;
   memcpy(s->name, t_fail_name, sizeof s->name);
   memcpy(s->code, t_fail_code, sizeof s->code);
   s->status = t_ans_status;
@@ -873,6 +1167,7 @@ void tf__http_state_save(TfHttpState *s) {
 }
 void tf__http_state_restore(const TfHttpState *s) {
   t_fail_kind = s->kind;
+  t_fail_code_n = s->code_n;
   memcpy(t_fail_name, s->name, sizeof s->name);
   memcpy(t_fail_code, s->code, sizeof s->code);
   t_ans_status = s->status;
@@ -884,12 +1179,79 @@ int tf_http(const TfHttpRequest *q, TfHttpResponse *r) {
   if (!g_transport) {
     rc = tf__http_native(q, r);
   } else {
-    memset(r, 0, sizeof *r);
-    r->content_length = r->range_start = r->range_total = -1;
+    response_init(r);
     rc = g_transport(q, r, g_transport_user);
   }
   note_answer(rc, r);
   return rc;
+}
+
+/* ------------------------------------------------------------------ 4.0.5: why a request failed (34.9.1, 37.3) */
+const char *const tf__cls_names[TF_CLS_N] = {"offline", "dns", "connect", "tls", "timeout", "no_answer", "http_3xx", "http_403",
+                                             "http_404", "http_429", "http_4xx", "http_503", "http_5xx", "cut", "bad_body"};
+int tf__cls_of_status(int st) {
+  if (st >= 200 && st < 300) return -1;
+  if ((st >= 100 && st < 200) || (st >= 300 && st < 400)) return TF_CLS_HTTP_3XX;
+  if (st == 403) return TF_CLS_HTTP_403;
+  if (st == 404) return TF_CLS_HTTP_404;
+  if (st == 429) return TF_CLS_HTTP_429;
+  if (st >= 400 && st < 500) return TF_CLS_HTTP_4XX;
+  if (st == 503) return TF_CLS_HTTP_503;
+  if (st >= 500 && st < 600) return TF_CLS_HTTP_5XX;
+  return TF_CLS_NO_ANSWER;
+}
+/* without a status, the platform's error (34.9.1's table, the C column) */
+static int cls_of_error(long code, int kind) {
+#ifdef _WIN32
+  switch ((DWORD)code) {
+  case ERROR_WINHTTP_NAME_NOT_RESOLVED: return TF_CLS_DNS;
+  case ERROR_WINHTTP_CANNOT_CONNECT:
+  case ERROR_WINHTTP_CONNECTION_ERROR: return TF_CLS_CONNECT; /* before the status */
+  case ERROR_WINHTTP_SECURE_FAILURE: return TF_CLS_TLS;
+  case ERROR_WINHTTP_TIMEOUT: return TF_CLS_TIMEOUT;
+  default: break;
+  }
+#else
+  switch ((CURLcode)code) {
+  case CURLE_COULDNT_RESOLVE_HOST: return TF_CLS_DNS;
+  case CURLE_COULDNT_CONNECT:
+  case CURLE_COULDNT_RESOLVE_PROXY:
+  case CURLE_SEND_ERROR:
+  case CURLE_RECV_ERROR:
+  case CURLE_GOT_NOTHING: return TF_CLS_CONNECT; /* refused, reset or closed before the status, a proxy that failed */
+  case CURLE_SSL_CONNECT_ERROR:
+  case CURLE_PEER_FAILED_VERIFICATION:
+  case CURLE_SSL_CERTPROBLEM:
+  case CURLE_SSL_CIPHER:
+  case CURLE_SSL_CACERT_BADFILE:
+  case CURLE_SSL_ENGINE_NOTFOUND:
+  case CURLE_SSL_ENGINE_SETFAILED:
+  case CURLE_SSL_ISSUER_ERROR:
+  case CURLE_SSL_CRL_BADFILE: return TF_CLS_TLS;
+  case CURLE_OPERATION_TIMEDOUT: return TF_CLS_TIMEOUT;
+  default: break;
+  }
+#endif
+  return kind == TF__FAIL_TIMEOUT ? TF_CLS_TIMEOUT : TF_CLS_NO_ANSWER;
+}
+int tf__http_class(int rc, const TfHttpResponse *r) {
+  const int st = r ? r->status : 0;
+  if (!rc) {
+    if (st == 304) return -1;
+    return st > 0 ? tf__cls_of_status(st) : TF_CLS_NO_ANSWER;
+  }
+  if (t_fail_kind == TF__FAIL_CANCELLED) return -1;
+  if (st > 0) {
+    if (st >= 200 && st < 300) return t_fail_kind == TF__FAIL_ANSWER ? TF_CLS_BAD_BODY : TF_CLS_CUT;
+    return tf__cls_of_status(st);
+  }
+  return cls_of_error(t_fail_code_n, t_fail_kind);
+}
+int tf__http_proto(const TfHttpResponse *r) {
+  if (!r || r->status <= 0 || !r->protocol[0]) return 0;
+  if (!strcmp(r->protocol, "h3")) return 3;
+  if (!strcmp(r->protocol, "h2")) return 2;
+  return 1;
 }
 
 /* ------------------------------------------------------------------ the kind of connection */

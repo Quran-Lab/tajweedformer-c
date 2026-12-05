@@ -71,6 +71,7 @@ struct TfSession {
   uint64_t take_id; /* the take's id in the Core's recited journal; 0 when the detector is off */
   int measured;     /* the detector counted this take: the app's report is not used */
   qlc_recited_result range; /* what it counted (never given to the app): a late report's outcomes pair with it */
+  uint64_t wait_id;          /* 4.1.0: the take ended with no report: its search waits for this Session's (tf_recited.c) */
   long long hour_ms[24];    /* ms of speech by the learner's local hour at each chunk (17.8 hour_speech_s) */
 };
 
@@ -278,6 +279,9 @@ static TfSession *session_new(TfModel *m, const TfSessionOptions *opt, int rate_
     tf__model_context_in_force(m, context, sizeof context);
   }
   const int rate = rate_override ? rate_override : o.sample_rate > 0 ? o.sample_rate : 16000;
+  /* 4.1.0 (UPDATE_41.md 44.7 item 2): a take that starts ends an update's window at once; the build in use's kept lease goes
+   * back first (a local call) when the window had another build's lease accepted */
+  tf__pm_window_stop(tf__model_pm(m));
   /* 4.0.3: the engine stays this Model's from its stream until the take holds it (no other Model of the folder takes
    * the Core's open model in between) */
   tf__model_engine_claim(m);
@@ -402,8 +406,15 @@ static void count_take(TfSession *s, int aborted, int end) {
   }
   tf__client_session_finished(c, &st);
   /* the recited range (17.1): measured by the Core's detector, else the app's report; a take that did not end
-   * with its Heads counts neither, and its journaled units are dropped */
-  if (!aborted && s->have_take) {
+   * with its Heads counts neither, and its journaled units are dropped. 4.1.0, one ayah search per take: a take the app
+   * reported is counted from its report and never searched; one with no report yet waits for it (30 s, or until the
+   * next take), and is searched then if none came */
+  if (!aborted && s->have_take && s->take_id && !s->recited.surah && tf__model_pm(s->m)) {
+    tf__recited_wait(c, tf__model_pm(s->m), s->zs, s->take_id);
+    s->wait_id = s->take_id;
+    s->measured = 0;
+    s->take_id = 0;
+  } else if (!aborted && s->have_take) {
     s->measured = tf__recited_finish(c, tf__model_pm(s->m), s->zs, s->take_id, s->recited.surah ? &s->recited : NULL, &s->range);
     if (s->recited.surah) s->recited.counted = 1;
     s->take_id = 0;
@@ -429,6 +440,7 @@ static int fail_take(TfSession *s, int code) {
   share_end(s, 0);
   tf__model_clear_session(s->m, s);
   count_take(s, 1, 2);
+  tf__model_installs_owed(s->m); /* 4.1.0: an install that waited for this take */
   emit(s, TF_EVENT_ENDED, 0, 0, TF_ENDED_ERROR, code);
   /* the callbacks may have used the thread's error: put this one back, with its cause (24.3 session) */
   take_cause(s);
@@ -456,6 +468,7 @@ static void wrap_up(TfSession *s, int reason) {
   /* the app's finish, silence, the limit, the clip's end: normal; the background reasons (never raised here) not */
   count_take(s, 0, reason == TF_ENDED_BACKGROUND || reason == TF_ENDED_HIDDEN || reason == TF_ENDED_INTERRUPTED ? 1 : 0);
   tf__model_engine_unclaim(s->m);
+  tf__model_installs_owed(s->m); /* 4.1.0: an install that waited for this take (the reference data) */
   if (reason) emit(s, TF_EVENT_ENDED, 0, 0, reason, 0);
 }
 
@@ -583,6 +596,7 @@ int tf_session_cancel(TfSession *s) {
   qlc_stream_reset(s->zs);
   tf__model_clear_session(s->m, s);
   count_take(s, 1, 3);
+  tf__model_installs_owed(s->m); /* 4.1.0: an install that waited for this take */
   return 0;
 }
 
@@ -713,6 +727,36 @@ int tf_session_report_recited_outcome(TfSession *s, int surah, int ayah_from, in
     const int rc = tf__recited_outcome(&tmp, surah, ayah_from, ayah_to, outcome, per_ayah, n_per_ayah);
     free(tmp.per);
     return tf__raise(rc);
+  }
+  if (state == 1 && s->wait_id) {
+    /* 4.1.0: the take's search waited for this report. Checked first (a refused call changes nothing, and the search
+     * still runs); then the report counts for the take and the search never runs, unless it ran already (30 s, or
+     * another take began): then its result decides, as before */
+    TfRecited chk;
+    memset(&chk, 0, sizeof chk);
+    const int bad = tf__recited_outcome(&chk, surah, ayah_from, ayah_to, outcome, per_ayah, n_per_ayah);
+    free(chk.per);
+    if (bad) return tf__raise(bad);
+    TfClient *c = client_hold(s);
+    const uint64_t id = s->wait_id;
+    qlc_recited_result res;
+    const int r = c ? tf__recited_claim(c, id, &res) : -1;
+    s->wait_id = 0;
+    if (r == 1) {
+      int rc = tf__recited_outcome(&s->recited, surah, ayah_from, ayah_to, outcome, per_ayah, n_per_ayah);
+      if (!rc) rc = tf__recited_report(&s->recited, NULL, 1, surah, ayah_from, ayah_to); /* the take's report, spent */
+      if (!rc) {
+        TfRecited app = s->recited;
+        tf__recited_app_take(c, tf__model_pm(s->m), id, &app);
+      }
+      tf__client_unhold(c);
+      return tf__raise(rc);
+    }
+    if (r == 0) {
+      s->measured = res.found && tf__recited_ok(res.surah, res.first, res.last);
+      s->range = res;
+    }
+    tf__client_unhold(c);
   }
   if (state == 1 && s->measured) {
     /* the detector counted this take: a report after it adds only its outcomes, paired with the measured ayahs */

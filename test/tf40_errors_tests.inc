@@ -76,8 +76,8 @@ static int t_errors(const char *dir, const char *work) {
     ok_codes += good;
   }
   /* 24.3: a time limit reached before any answer is `network` (and so needs_connection by 24.4 rule 1); an answer that
-   * began and stalled is `timeout` (download_failed by rule 2). Stage B (staging, 11-18): a lease or config request with
-   * no answer read `timeout`, its code did not fit the call's needs_connection and the report read download, network */
+   * began and stalled is `timeout` (download_failed by rule 2). A lease or config request with no answer must not read
+   * `timeout`: its code would not fit the call's needs_connection, and the report would read download, network */
   {
     tf__clear_error();
     tf__http_note(TF__FAIL_TIMEOUT, "ERROR_WINHTTP_TIMEOUT", 12002);

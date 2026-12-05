@@ -535,8 +535,8 @@ const char *tf__client_sharing_copy_json(TfClient *c) {
 }
 
 /* enabled = the signed config in force has sharing on: flags.contributions literally true. It is Quran Lab's incident
- * switch, never a decision about one app: every learner in every app is asked, and the choice is theirs (owner,
- * 11-19); since 2.0.1 the app's contributions option is ignored, and without a config in force nothing is asked
+ * switch, never a decision about one app: every learner in every app is asked, and the choice is theirs; since
+ * 2.0.1 the app's contributions option is ignored, and without a config in force nothing is asked
  * (2.0.0 defaulted to on when the config was missing). Enabled is never consent:
  * tf__client_sharing_state and every capture and upload also need the learner's "granted". */
 static int sharing_enabled(const TfClient *c) { return tf__client_flag(c, "contributions", 0); }
@@ -575,7 +575,7 @@ static void grant(Share *s);
 /* Sharing has just come on in this process (a yes on the sheet, the settings switch, or a config that turns the
  * switch on for a learner who said yes before): the uploader starts now. tf__client_launch starts it only for a
  * learner who had already said yes when the process started, so a yes given in a running app left its recordings on
- * disk until the next launch (production, 11-19: 301 s and nothing sent, then sent within 4 s of the next launch).
+ * disk until the next launch (301 s and nothing sent, then sent within 4 s of the next launch).
  * Idempotent: a running uploader is only woken. Not from tf__client_sharing_answer, the tests' 3.x answer: the tests
  * that use it start the uploader themselves when they want it. */
 static void uploads_start(TfClient *c) {

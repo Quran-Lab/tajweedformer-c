@@ -269,7 +269,7 @@ static int t_hosts(const char *nowait, const char *vec, const char *work) {
           tf__hosts_problem(tf_json_get(k, "hosts")) ? tf__hosts_problem(tf_json_get(k, "hosts")) : "-");
     ok += got == accepted;
   }
-  CHECK(cases && cases->n == 11 && ok == 11, "hosts vectors: %d of %d", ok, cases ? cases->n : 0);
+  CHECK(cases && cases->n >= 11 && ok == cases->n, "hosts vectors: %d of %d", ok, cases ? cases->n : 0);
   const TfJson *tb = tf_json_get(tel, "ttfb_buckets_ms"), *kb = tf_json_get(tel, "kbps_buckets");
   CHECK(tb && tb->n == 8 && kb && kb->n == 9 && tb->kids[0].num == 100 && tb->kids[7].num == 10000 && kb->kids[0].num == 32 && kb->kids[8].num == 8192,
         "hosts vectors: the buckets' edges are 34.6's");
@@ -279,6 +279,8 @@ static int t_hosts(const char *nowait, const char *vec, const char *work) {
   tf__download_pause_ms = 1;
   tf__dl_clock = fake_clock;
   tf__telemetry_hosts = 1; /* on, as 4.0.2 ships: `hosts` read as a delta carries it */
+  tf__dl_sends_max = 0;    /* 4.0.5: no send after a download here, so the day's pending counts keep the hosts read below
+                              (tf40_hosts_send checks that send) */
   char w[1100];
   const long long layers = rq_size(fx, "layers.zfw.qle");
   /* whole: every file and the manifest from the first host, the status 300 ms after each request, the bodies at
@@ -402,6 +404,7 @@ static int t_hosts(const char *nowait, const char *vec, const char *work) {
     if (c) tf_client_destroy(c);
   }
   tf__dl_clock = NULL;
+  tf__dl_sends_max = 4;
   tf__telemetry_hosts = 1; /* as it ships */
   tf__download_pause_ms = 1000;
   tf_http_set_transport(tf_test_net, NULL);

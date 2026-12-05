@@ -30,6 +30,11 @@ TfLbServer *tf_lb_start(TfLbHandler h, void *user);
 /* the same, but every connection is accepted and then held open with nothing read or sent (a host that accepts and
  * never answers; a client speaking TLS to it waits in its handshake) until tf_lb_stop */
 TfLbServer *tf_lb_start_silent(void);
+/* 4.0.5: the same, but keep-alive: answers carry no "Connection: close" and each connection stays open for the next
+ * request (several at once, answered one at a time), so a test sees whether a client opens one connection or many */
+TfLbServer *tf_lb_start_keepalive(TfLbHandler h, void *user);
+int tf_lb_accepts(const TfLbServer *s);  /* connections accepted so far (keep-alive mode) */
+void tf_lb_drop_idle(TfLbServer *s);     /* closes every open connection, as a server's idle timeout does */
 int tf_lb_port(const TfLbServer *s);
 void tf_lb_stop(TfLbServer *s);
 /* a port of 127.0.0.1 nothing listens on (bound, then closed): a connection to it is refused */

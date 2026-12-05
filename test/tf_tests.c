@@ -146,20 +146,23 @@ static int crypto_tests(void) {
     free(a);
   }
   /* RFC 8032 section 7.1, tests 1, 2 and 3 */
-  static const struct { const char *pk, *msg, *sig; } v[] = {
-      {"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+  static const struct { const char *sk, *pk, *msg, *sig; } v[] = {
+      {"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"},
-      {"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+      {"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"},
-      {"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
+      {"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"},
   };
   for (size_t i = 0; i < sizeof v / sizeof v[0]; ++i) {
-    uint8_t pk[32], sig[64], msg[8];
+    uint8_t sk[32], pk[32], sig[64], mine[64], msg[8];
+    hex(v[i].sk, sk, 32);
     hex(v[i].pk, pk, 32);
     hex(v[i].sig, sig, 64);
     const size_t n = strlen(v[i].msg) / 2;
     hex(v[i].msg, msg, n);
+    tf_ed25519_sign(mine, msg, n, sk); /* the tests' stand-in servers sign so (the server's signed time, 18.4.7.4) */
+    CHECK(!memcmp(mine, sig, 64), "RFC 8032 vector %d: the signature made is not the vector's", (int)i + 1);
     CHECK(tf_ed25519_verify(sig, msg, n, pk) == 1, "RFC 8032 vector %d does not verify", (int)i + 1);
     sig[5] ^= 1;
     CHECK(tf_ed25519_verify(sig, msg, n, pk) == 0, "RFC 8032 vector %d verifies with a flipped bit", (int)i + 1);
@@ -221,6 +224,8 @@ static int fresh_work(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   tf_http_set_transport(tf_test_net, NULL); /* no test reaches a host but this machine (tf_test_net.h) */
+  tf__ep_preconnect_on = 0; /* 4.0.5: the stand-ins count requests */
+  tf__client_resume_on = 0;
   cap_own_memory();
   tf__client_no_timer = 1; /* the replayed exchanges and stubs run on the test's thread */
   if (fresh_work(argc, argv)) return 2;

@@ -388,7 +388,7 @@ static int bitrate_tests(const char *vdir, const char *dir) {
   free(x);
 
   /* 3. the wiring: the outbox's network failure lowers the NEXT segment of a running capture; three successes
-   * raise it again (1 s segments, the stub qlab-api and R2) */
+   * raise it again (1 s segments, the stub API and R2) */
   stub_reset();
   tf__share_plan[0] = tf__share_plan[1] = tf__share_plan[2] = tf__share_plan[3] = 1;
   float *y = (float *)malloc(sizeof(float) * 48000 * 20);
@@ -817,7 +817,7 @@ static int consent_tests(const char *vdir, const char *fx_path, const char *dir)
        "{\"v\":1,\"consent\":\"unknown\",\"asks\":0,\"lastAskSession\":1,\"sessions\":4,\"thanked\":false,\"decidedAt\":1762500000,"
        "\"consentVersion\":\"share-2026-11-07\",\"consentTextSha256\":null,\"guardian\":false,\"sharedSessions\":0,\"pendingAsk\":0,\"update\":1}",
        "share-2026-11-07"},
-      /* section 26 (Quran Lab's rule: never ask again): a yes given on the guardian sheet of a 3.x app made for
+      /* section 26 (a yes is never asked again): a yes given on the guardian sheet of a 3.x app made for
        * children is a yes like any other. The state is the file 3.1 writes for it */
       {"a 3.x grant on the guardian sheet",
        "{\"v\":1,\"consent\":\"granted\",\"asks\":1,\"lastAskSession\":2,\"sessions\":5,\"thanked\":true,\"decidedAt\":1763100000,"
@@ -1494,7 +1494,7 @@ static int sdk_latest_tests(const char *configs, const char *dir) {
   if (!g_sl.fx) return 2;
   tf_mkdirs(dir);
   tf_http_set_transport(sl_stub, NULL);
-  static const char want[] = "Quran Lab SDK 4.0.4 is available (recommended), you have " TF_SDK_VERSION ": https://github.com/Quran-Lab/tajweedformer-c/releases";
+  static const char want[] = "Quran Lab SDK 4.1.1 is available (recommended), you have " TF_SDK_VERSION ": https://github.com/Quran-Lab/tajweedformer-c/releases";
   char d[1100];
   /* newer: one line at launch; a second newer config (a refresh) adds none */
   snprintf(d, sizeof d, "%s/newer", dir);

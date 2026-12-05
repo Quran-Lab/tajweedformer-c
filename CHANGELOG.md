@@ -1,11 +1,59 @@
 # Changelog
 
-## Unreleased
+## 4.1.0
 
-- Licence: from the next release, the SDK and the model are under the Quran-Lab No-Profit License 1.3 (NPL-1.3),
-  which replaces NPL-1.2. NPL-1.3 forbids using the model or its outputs to train other models without Quran Lab's
-  written permission, and TajweedFormer V4 and later models are used only through the SDK. The licence's Changes
-  paragraph lists the rest.
+- **Changed: an update never stops a working model.** When Quran Lab names a newer build, the SDK downloads it in the
+  background beside the build in use, on a thread of the Client, while the app keeps reciting on the old one;
+  `tf_client_model` never waits for that download and never fails because of it. The new build becomes the one
+  `tf_client_model` opens only after a trial on this machine (its model key, its install, one chunk of silence, its
+  close) and at the next `tf_client_model` after that trial. Nothing of the old build is deleted before then. A build
+  that fails its trial on this machine is not downloaded again until Quran Lab names another one; Quran Lab is told
+  once, in an issue report (`update_failed`, `trial:<stage>:<code>`). No trial result ever reaches the app: every call
+  opens the build in use, and its errors are that build's. `tf_client_prefetch` downloads the newer build and runs its
+  trial when no model is open; otherwise the trial waits for a moment between takes or for the next `tf_client_model`.
+  When the build in use can no longer get a model key from Quran Lab, the trial runs anyway, and a new build that
+  passes it is what the next `tf_client_model` opens.
+- **Changed: a take never waits for an update.** An update's install happens between takes. A take that starts while
+  one runs ends it at once, and the take opens the build in use as before. A file of the build in use that the open
+  model reads (another context's files, the reference data) and that arrives during a take is installed when the take
+  ends: the call returns `TF_ERR_SESSION_OPEN` (not now), and the download counts as ready, never as a failure. A
+  `tf_client_model` that comes during a trial's open waits for it at most 60 seconds, then returns
+  `TF_ERR_SESSION_OPEN`.
+- **Changed: `tf_client_remove_models` ends an update's work first.** Its download, its install and its requests stop,
+  then the files go. When a step of the update is still ending after 10 seconds, the call removes nothing and returns
+  `TF_ERR_STORAGE_FAILED`: call it again.
+- **Added: the whole reference data.** `tf_reference_words`, `tf_reference_cross_ayah` and `tf_reference_names` give,
+  for an ayah, each word's units, the expected flags at each unit (shadda, qalqalah, ghunna, tafkheem), its madd entries
+  (class, kind, the counts the rules allow and the counts a judge accepts), its legal forms at waqf and wasl (rawm and
+  sukun included, each with its khilaf wajh), and whether a stop may follow it. New types: `TfReferenceWord`,
+  `TfReferenceUnitFlags`, `TfReferenceMadd`, `TfReferenceForm`, `TfReferenceCrossAyah`, with `TF_MADD_*` and
+  `TF_FORM_*`. `tf_reference_fetch` downloads them once, about 1 MB, and `tf_client_remove_models` keeps them. The SDK
+  never judges, aligns or compares with them: the app's judge does. `tf_reference_units` is unchanged. A missing or bad
+  pack is `TF_ERR_REFERENCE_MISSING`, its cause's `error_code` `pack_download` or `pack_mismatch`.
+- **Changed: one ayah search per take.** A take the app reports with `tf_session_report_recited` during the take, or
+  until 30 s after it ends (or the next take starts, or the Client is destroyed), is counted from the app's range, and
+  the SDK runs no ayah search for it. A take with no report by then is searched exactly once. A restart never searches
+  a reported take.
+- **Added: per-ayah counts in the daily telemetry.** How often each ayah was recited (`ayah_counts`, per app and day,
+  from measured takes only; at most 2,000 ayahs a day, the rest counted in `ayah_counts_dropped`).
+- **Changed: the model key is asked for less.** No model key is asked for within 30 minutes of the last one this
+  install got for the same build while that one can still be used, and an open that finds another build's key asks for
+  its own at most once a build per 30 minutes. A failed request for a newer build's key never counts against the build
+  in use: it waits in a row of its own.
+- **Changed: the Core is 4.1.0-c4** (`core/CORE_RELEASE`). Its clock follows Quran Lab's signed time, which the SDK
+  hands it with every model key: a machine whose clock runs ahead or behind no longer has a fresh key refused.
+- **Changed: faster calls and downloads.** The Client opens its connection to Quran Lab's API while it starts and keeps
+  it for every call (HTTP/2 where the system has it). A model file whose server is slow gets its second half from a
+  second server, and a model request with no answer after 1.5 s also goes to the next server. Every file is still held
+  to its signed size and SHA-256.
+- **Changed: a download goes on after the process ends.** A model download the app asked for that did not finish goes
+  on at the next `tf_client_create`, from the bytes already on disk; a `tf_client_model` or `tf_client_prefetch` made
+  meanwhile waits for it and finds the files in place. `tf_client_remove_models` ends it.
+- **Changed: the message for `lease_attestation_required`** (a refusal under `TF_ERR_SERVER_REJECTED`) says what an
+  app's production installs need and where the app's Setup tab says it.
+- Licence: the SDK and the model are under the Quran-Lab No-Profit License 1.3 (NPL-1.3), which replaces NPL-1.2.
+  NPL-1.3 forbids using the model or its outputs to train other models without Quran Lab's written permission, and
+  TajweedFormer V4 and later models are used only through the SDK. The licence's Changes paragraph lists the rest.
 
 ## 4.0.3
 

@@ -21,11 +21,14 @@
  *                                           Retry-After, a refusal ending it, a 7-day lease of a desktop install
  *   tf40_tests grace_vectors <vectors> <grace40> <work>   grace.json's override_leases and 15 sequences through this
  *                                           SDK's key store, clocks and saved state and the Core (make_grace40.py)
- *   tf40_tests lease_clock <fixture> <work>   the staging clock case of 11-15: on one boot moved past exp, a lease
+ *   tf40_tests lease_clock <fixture> <work>   the clock case: on one boot moved past exp, a lease
  *                                           from a server whose clock stayed behind is refused as expired, one from
  *                                           a server whose clock moved with the device's re-anchors and opens
  *   tf40_tests recited   -        <work>    the recited range's precedence and the wire form (17.1)
  *   tf40_tests outcome   -        <work>    17.9's arguments and counts
+ *   tf40_tests one_search -       <work>    4.1.0: one ayah search per take: a reported take is never searched (at its
+ *                                           end, after it, in a restart's recovery); an unreported one waits for its
+ *                                           report (30 s, or the next take)
  *   tf40_tests learner   -        <work>    section D's automatic groups (17.8, 17.9): learner, learner_gap and streak
  *                                           once per active day, take_s, session_s (a killed session closed at the
  *                                           next start), hour_speech_s, juz_ayahs, repeat_ayahs, first and repeat,
@@ -78,6 +81,13 @@
  *   tf40_tests lifetime_open <fixture> <work>   4.0.3, on the encrypted test build: the Core's one open model is the
  *                                           folder's; a Client made after another's destroy opens beside its kept
  *                                           Model (tf40_lifetime_tests.inc)
+ *   tf40_tests update <nowait40> <work>     4.1.0: an open refused for another build's lease leases its own again; an
+ *                                           update waits while another build is open, becomes current only after a
+ *                                           trial open, and a build that fails it is refused; an install a take holds
+ *                                           back is not now (tf40_update_tests.inc)
+ *   tf40_tests per_ayah <test/data/sdk_4.0.0> <work>   4.1.0, ANALYTICS_40.md 22.7: per_ayah_40.json's cases replayed
+ *                                           through the count step and the seal, each delta's recited fields as
+ *                                           expect, and 22.7.4's rules (tf40_per_ayah_tests.inc)
  * <vectors>: the contract's sdk_4.0.0/vectors. Nothing here reaches a network: every request goes to the stand-in. */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -309,7 +319,7 @@ static int t_ikey(const char *work) {
     memcpy(pending, tf__ikey_spki(a, 2, &n), 91);
     /* the attest's own proof (18.4.3): while a new key is pending, the signature made for the attest (tf__ikey_sign,
      * pending) verifies with the signing key the attest names (tf__ikey_spki 1). A file key store signs with its pending
-     * key; until 11-18 the old key was named, and production refused every Linux install's first attest (Stage B) */
+     * key; with the old key named, the server would refuse every Linux install's first attest (401 install_sig_invalid) */
     {
       uint8_t ps2[65], sig2[72];
       size_t sl2 = sizeof sig2;
@@ -534,73 +544,60 @@ static int t_lease(const char *vec, const char *work) {
   return done("lease");
 }
 
-/* the clock rule of clock.json, as a reference (in seconds): what the Core must answer to this SDK's clocks */
+/* spec fix 17's clock (PROTECTED_MODEL.md 18.4.7, clock.json), as a reference in seconds: now = anchor + what the SDK's
+ * boot counter counted since the anchor; a counter that went back (a reboot) adds its new value. The wall clock and the boot
+ * id are never read. (The Core's own reading of the OS's counter counts too, less 60 s: in this test's few seconds it adds
+ * nothing.) */
 typedef struct {
-  int has;
-  long long floor, now, last_boot, offset, exp;
-  char boot_id[16];
+  long long anchor, counted_ms, last_ms;
 } RefClock;
-static void ref_check(RefClock *r, long long wall, long long boot, const char *bid, long long *now, long long *floor) {
-  if (!strcmp(r->boot_id, bid)) {
-    r->floor += boot - r->last_boot;
-    r->now += boot - r->last_boot;
-  } else {
-    r->floor += boot;
-    const long long a = r->now + boot, b = wall + r->offset;
-    r->now = a > b ? a : b;
-  }
-  if (r->now < r->floor) r->now = r->floor;
-  r->last_boot = boot;
-  snprintf(r->boot_id, sizeof r->boot_id, "%s", bid);
-  *now = r->now;
-  *floor = r->floor;
+static long long ref_step(RefClock *r, long long boot_ms) {
+  r->counted_ms += boot_ms >= r->last_ms ? boot_ms - r->last_ms : boot_ms;
+  r->last_ms = boot_ms;
+  return r->anchor + r->counted_ms / 1000;
 }
+
 static int t_clock(const char *vec, const char *work) {
   TfJson *lj = load_json(vec, "lease.json"), *cj = load_json(vec, "clock.json");
   if (!lj || !cj) return 2;
   tf__plat_test_no_counter = 1;
   const TfJson *a0 = &tf_json_get(lj, "accept")->kids[0];
   const long long iat = N(tf_json_get(a0, "fields"), "iat"), exp = N(tf_json_get(a0, "fields"), "exp");
-  /* the steps: clock.json's situations, laid on the vectors' lease (its iat and exp) */
+  /* the steps: clock.json's situations, laid on the vectors' lease (its iat and exp); the wall clock and the boot id move
+   * as a device's do, and only the boot counter counts */
   static const struct {
     long long dwall, boot;
     const char *bid;
+    int reboot_seen;
     const char *what;
   } steps[] = {
-      {50, 1000, "b1", "the lease"},
-      {3650, 4600, "b1", "an hour later, the same boot"},
-      {-86400 * 30, 8200, "b1", "the wall clock moved back a month: nothing changes on the same boot"},
-      {86400 * 300, 11800, "b1", "the wall clock moved forward: nothing changes on the same boot"},
-      {7300, 60000, "b2", "a reboot: the stored time plus the new boot, or the corrected wall clock"},
-      {86400 * 3, 61000, "b2", "the wall clock days ahead on that boot: not read"},
-      {86400 * 3, 1000, "b3", "a reboot with the wall clock days ahead: the lease ends early (needs a connection)"},
-      {600, 2000, "b3", "back on that boot"},
+      {50, 1000, "b1", 0, "the lease: the clock anchored at its iat"},
+      {3650, 4600, "b1", 0, "an hour later on the wall clock, 3.6 s on the counter: the counter counts"},
+      {-86400 * 30, 8200, "b1", 0, "the wall clock moved back a month: not read"},
+      {86400 * 300, 11800, "b1", 0, "the wall clock moved forward: not read"},
+      {7300, 60000, "b2", 0, "another boot id, the counter on: the boot id is not read"},
+      {86400 * 3, 61000, "b2", 0, "the wall clock days ahead: not read"},
+      {86400 * 3, 1000, "b3", 1, "a reboot (the counter went back): the new boot's own count, and the refresh due"},
+      {600, 2000, "b3", 1, "on that boot: the refresh stays due until a lease or a signed time"},
   };
   Host h;
   if (host_open(&h, vec, work)) return 2;
-  RefClock ref;
-  memset(&ref, 0, sizeof ref);
+  RefClock ref = {iat, 0, steps[0].boot};
   for (size_t i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
     set_clock(iat + steps[i].dwall, steps[i].boot, steps[i].bid);
-    long long rnow, rfloor;
+    long long rnow = iat;
     if (i == 0) {
       const int st = accept_hex(&h, S(a0, "lease_hex"), NULL);
       CHECK(st == QLC_OK, "clock: the lease is accepted");
-      ref.has = 1;
-      ref.floor = ref.now = iat; /* a first lease anchors at its own iat, whatever the device's clock says */
-      ref.offset = iat - (iat + steps[i].dwall);
-      ref.last_boot = steps[i].boot / 1000;
-      ref.exp = exp;
-      snprintf(ref.boot_id, sizeof ref.boot_id, "%s", steps[i].bid);
-      rnow = rfloor = iat;
     } else {
-      ref_check(&ref, iat + steps[i].dwall, steps[i].boot / 1000, steps[i].bid, &rnow, &rfloor);
+      rnow = ref_step(&ref, steps[i].boot);
     }
     qlc_lease_status ls;
     tf__pm_status(h.p, &ls);
     const int want_valid = rnow < exp;
-    CHECK(ls.now == rnow && ls.valid == want_valid, "clock step %d (%s): now %lld valid %d, the rule says %lld %d", (int)i, steps[i].what,
-          (long long)ls.now, ls.valid, rnow, want_valid);
+    CHECK(ls.now == rnow && ls.valid == want_valid && ls.refresh_due == steps[i].reboot_seen,
+          "clock step %d (%s): now %lld valid %d refresh_due %d, the rule says %lld %d %d", (int)i, steps[i].what, (long long)ls.now, ls.valid,
+          ls.refresh_due, rnow, want_valid, steps[i].reboot_seen);
   }
   printf("  %d steps on this SDK's clocks; clock.json's %d sequences run in the Core's own vectors\n", (int)(sizeof steps / sizeof steps[0]),
          tf_json_get(cj, "sequences")->n);
@@ -782,8 +779,30 @@ typedef struct {
    * and a cancel of its flag ends it at once as the transport's would; holding: 1 while it waits, 2 cancelled, 3 answered */
   const char *hold_url;
   int hold_ms, holding;
+  /* 4.1.0 (tf40_tests update): the fixture's update b2 (make_flow40.py --contexts) is served beside its first build: its
+   * manifest and files on the model host, its lease to a lease request that names it; lease_b2 says which build each
+   * lease request named (0 the first, 1 the update), b2_files counts the update's model files served */
+  int lease_b2[16], n_lease_b2, b2_files, b2_manifests;
+  const char *lease_time; /* 4.1.0 (spec fix 17): the `time` every lease answer carries (NULL: none) */
+  /* 4.1.0 (UPDATE_41.md 44.11 item 5): a lease request that names b2 is answered b2_fail with b2_fail_body (-1: no answer) */
+  int b2_fail;
+  const char *b2_fail_body;
+  /* 4.1.0 (Core 4.1.0-c4, spec fix 17): a lease request whose core carries its clock record gets the server's signed time
+   * for that record's nonce (PROTECTED_MODEL.md 18.4.7.4), time_at (0: this machine's clock), signed by the contract's
+   * test signer, a key the test Core pins */
+  int sign_time;
+  long long time_at;
+  /* a lease request that names the first build (not b2) is answered b1_fail (-1: no answer), with
+   * b1_fail_body (NULL: a 503's lease_unavailable); contract 660664d: b2_later answers b2's with b2_lease_later */
+  int b1_fail, b2_later;
+  const char *b1_fail_body;
+  int config_asks, model_asks; /* config requests and model file requests asked, answered or not */
+  int lease_asks;              /* requests of the lease's routes (challenge, model-key), answered or not */
+  int empty_bearer;            /* requests whose Authorization was "Bearer " and no token */
 } Fake;
 static Fake g_f;
+/* 4.1.0: the models hosts' /reference/ route, when a test sets it */
+static int (*g_ref_route)(const TfHttpRequest *q, TfHttpResponse *r);
 static _Thread_local double t_fake_clock; /* seconds, on each thread its own (a lane's requests run on its thread) */
 static double fake_clock(void) { return t_fake_clock; }
 /* 4.0.1: the downloader's lanes ask for files from several threads at once, beside the lease on the caller's thread:
@@ -894,6 +913,7 @@ static int scripted(const TfHttpRequest *q, TfHttpResponse *r, const TfJson *a) 
   tf_buf_free(&o);
   return 0;
 }
+static void signed_time(const TfJson *b, long long t, char *out, size_t cap);
 static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
   (void)user;
   memset(r, 0, sizeof *r);
@@ -901,6 +921,10 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
   const int host = api_host_of(q->url);
   if (host >= 0) g_f.api_asked[host]++;
   tf_mutex_lock(&g_f_lock);
+  g_f.config_asks += strstr(q->url, "/v1/config") != NULL;
+  g_f.model_asks += strstr(q->url, "/models/") != NULL;
+  g_f.lease_asks += strstr(q->url, "/v1/model-key") != NULL || strstr(q->url, "/v1/attest/challenge") != NULL;
+  for (const char *const *h = q->headers; h && *h; ++h) g_f.empty_bearer += !strcmp(*h, "authorization: Bearer ");
   if (g_f.n_req < 160) {
     g_f.req_from[g_f.n_req] = q->range_from > 0 ? q->range_from : 0;
     g_f.req_ifr[g_f.n_req] = q->if_range && *q->if_range;
@@ -912,7 +936,13 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
   if (g_f.hold_url && strstr(q->url, g_f.hold_url)) {
     __atomic_store_n(&g_f.holding, 1, __ATOMIC_SEQ_CST);
     for (int waited = 0; waited < g_f.hold_ms; waited += 10) {
-      if (q->cancel && __atomic_load_n(q->cancel, __ATOMIC_SEQ_CST)) {
+      if (q->timeout_s > 0 && waited >= q->timeout_s * 1000) { /* the request's time limit, as the transport's */
+        tf_json_free(b);
+        __atomic_store_n(&g_f.holding, 2, __ATOMIC_SEQ_CST);
+        tf__http_note(TF__FAIL_TIMEOUT, "ERROR_WINHTTP_TIMEOUT", 12002);
+        return tf__fail(TF__ERR_NETWORK, "timed out (simulated)");
+      }
+      if ((q->cancel && __atomic_load_n(q->cancel, __ATOMIC_SEQ_CST)) || (q->cancel2 && __atomic_load_n(q->cancel2, __ATOMIC_SEQ_CST))) {
         tf_json_free(b);
         __atomic_store_n(&g_f.holding, 2, __ATOMIC_SEQ_CST);
         tf__http_note(TF__FAIL_CANCELLED, "ERROR_WINHTTP_OPERATION_CANCELLED", 0);
@@ -1024,16 +1054,32 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
       int shape = b && b->type == TJ_OBJ && b->n == 12;
       for (size_t k = 0; shape && k < 12; ++k) shape = tf_json_get(b, top[k]) != NULL;
       const TfJson *co = tf_json_get(b, "core");
-      shape = shape && co && co->type == TJ_OBJ && co->n == 5;
+      /* spec fix 17 (the Core 4.1.0-c4): core.clock, 48 base64url characters, as qlc_lease_ask writes it */
+      const char *clk = tf_json_str(tf_json_get(co, "clock"));
+      shape = shape && co && co->type == TJ_OBJ && co->n == (clk ? 6 : 5) && (!clk || strlen(clk) == 48);
       for (size_t k = 0; shape && k < 5; ++k) shape = tf_json_get(co, core[k]) != NULL;
+      const int b2 = tf_json_get(fx, "b2_build") && !strcmp(S(b, "build"), S(fx, "b2_build"));
+      if (g_f.n_lease_b2 < 16) g_f.lease_b2[g_f.n_lease_b2++] = b2;
       shape = shape && !strcmp(S(co, "release"), "4.0.0-c1") && strlen(S(co, "proof")) == 22 && !strcmp(S(b, "platform"), tf__platform_name()) &&
-              !strcmp(S(b, "build"), S(fx, "build")) && !strcmp(S(b, "install_cert"), S(fx, "cert"));
+              (b2 || !strcmp(S(b, "build"), S(fx, "build"))) && !strcmp(S(b, "install_cert"), S(fx, "cert"));
       g_f.bad_lease += !shape;
       const TfJson *pn = tf_json_get(co, "piece");
       if (g_f.n_named < 16) g_f.named[g_f.n_named++] = pn && pn->type == TJ_NUM ? (int)pn->num : -1;
       char text[300];
       snprintf(text, sizeof text, "quranlab-lease-ask 1\n%s\n%s\n", S(b, "challenge"), S(b, "build"));
       if (!sig_ok(S(b, "install_sign_key"), S(b, "install_sig"), text)) g_f.bad_lease_sig++;
+      if (b2 && g_f.b2_fail) {
+        tf_json_free(b);
+        if (g_f.b2_fail < 0) return tf__fail(TF__ERR_NETWORK, "the stand-in does not answer");
+        answer(r, g_f.b2_fail, g_f.b2_fail_body ? g_f.b2_fail_body : "{}");
+        return 0;
+      }
+      if (!b2 && g_f.b1_fail) {
+        tf_json_free(b);
+        if (g_f.b1_fail < 0) return tf__fail(TF__ERR_NETWORK, "the stand-in does not answer");
+        answer(r, g_f.b1_fail, g_f.b1_fail_body ? g_f.b1_fail_body : "{\"error\":\"lease_unavailable\"}");
+        return 0;
+      }
       TfBuf o;
       tf_buf_init(&o);
       if (g_f.lease_mode == LEASE_SIGNED_STOP || g_f.lease_mode == LEASE_SIGNED_STOP_NOW || g_f.lease_mode == LEASE_UNSIGNED_STOP) {
@@ -1083,7 +1129,15 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
         answer(r, 200, o.p);
       } else {
         /* LEASE_LATER: the install's next lease, issued 30 hours after the first (make_flow40.py lease_later) */
-        tf_json_write(&o, tf_json_get(fx, g_f.lease_mode == LEASE_LATER ? "lease_later" : "lease"));
+        tf_json_write(&o, tf_json_get(fx, b2 ? (g_f.b2_later ? "b2_lease_later" : "b2_lease") : g_f.lease_mode == LEASE_LATER ? "lease_later" : "lease"));
+        char st[400] = "";
+        if (g_f.sign_time) signed_time(b, g_f.time_at ? g_f.time_at : (long long)time(NULL), st, sizeof st);
+        const char *tm = g_f.lease_time ? g_f.lease_time : st[0] ? st : NULL;
+        if (tm && o.p && o.n && o.p[o.n - 1] == '}') {
+          o.n--;
+          o.p[o.n] = 0;
+          tf_buf_printf(&o, ",\"time\":\"%s\"}", tm);
+        }
         answer(r, 200, o.p);
       }
       tf_buf_free(&o);
@@ -1091,27 +1145,37 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
       if (!strcmp(path, "/v1/register")) snprintf(g_f.last_register, sizeof g_f.last_register, "%.*s", (int)q->body_n, (const char *)q->body);
       answer(r, 200, "{}"); /* register, telemetry, issues */
     }
+  } else if (g_ref_route && strstr(q->url, "/reference/")) {
+    rc = g_ref_route(q, r);
   } else {
     /* the model host: {cdn}/{repo}/{build}/sdk/v4.0/{path}, and the lease answer's base (another folder) */
     const char *rel = strstr(q->url, "/sdk/v4.0/");
-    const char *lb = S(tf_json_get(fx, "lease"), "base");
+    /* 4.1.0: a request for the fixture's update (b2) is served from its own manifest and files */
+    const int b2 = tf_json_get(fx, "b2_build") && strstr(q->url, S(fx, "b2_build")) != NULL;
+    const char *lb = S(tf_json_get(fx, b2 ? "b2_lease" : "lease"), "base");
     const int from_base = !strncmp(q->url, lb, strlen(lb));
     tf_mutex_lock(&g_f_lock);
     g_f.no_token += !has_header(q, "authorization: Bearer ");
     tf_mutex_unlock(&g_f_lock);
-    if (!rel || !strstr(q->url, S(fx, "build"))) {
+    if (!rel || (!b2 && !strstr(q->url, S(fx, "build")))) {
       answer(r, 404, "{}");
     } else {
       rel += 10;
       char *data = NULL;
       size_t n = 0;
       if (!strcmp(rel, "manifest.json")) {
-        data = dupz(S(fx, "manifest"), strlen(S(fx, "manifest")));
+        const char *mt = S(fx, b2 ? "b2_manifest" : "manifest");
+        data = dupz(mt, strlen(mt));
         n = strlen(data);
         tf_mutex_lock(&g_f_lock);
-        if (from_base) g_f.manifest_base++;
+        if (b2) g_f.b2_manifests++;
+        else if (from_base) g_f.manifest_base++;
         else g_f.manifest_host++;
         tf_mutex_unlock(&g_f_lock);
+      } else if (b2 && tf_json_get(tf_json_get(fx, "b2_files"), rel)) {
+        uint8_t *bb = NULL;
+        n = unhex(S(tf_json_get(fx, "b2_files"), rel), &bb);
+        data = (char *)bb;
       } else if (tf_json_get(fx, "cdn_dir")) {
         char *p = tf_path_join(S(fx, "cdn_dir"), rel);
         if (!p || tf_read_file(p, &data, &n)) data = NULL;
@@ -1131,7 +1195,8 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
       } else {
         tf_mutex_lock(&g_f_lock);
         g_f.files++;
-        if (from_base) g_f.files_base++;
+        if (b2) g_f.b2_files++;
+        else if (from_base) g_f.files_base++;
         else g_f.files_host++;
         tf_mutex_unlock(&g_f_lock);
         const long long from = q->range_from > 0 ? q->range_from : 0;
@@ -1183,6 +1248,32 @@ static TfClient *flow_client_in(const char *work) {
 static TfClient *flow_client(const char *work) {
   rmrf(work);
   return flow_client_in(work);
+}
+/* PROTECTED_MODEL.md 18.4.7.4: the server's signed time for a lease request's clock record: base64url of
+ * "quranlab-time 1\n" <the record's nonce, 22 base64url> "\n" <the install hash: SHA-256 of install_key> "\n" <t> "\n", a dot,
+ * base64url of its Ed25519 signature by the contract's test signer (protected40.py SIGNER: stream("quranlab-test-signing-seed",
+ * 32) as its seed). "" when the request carries no record */
+static void signed_time(const TfJson *b, long long t, char *out, size_t cap) {
+  out[0] = 0;
+  const char *clk = tf_json_str(tf_json_get(tf_json_get(b, "core"), "clock")), *ik = tf_json_str(tf_json_get(b, "install_key"));
+  if (!clk || !ik) return;
+  uint8_t *rec = NULL, *key = NULL;
+  const size_t rn = unb64(clk, &rec), kn = unb64(ik, &key);
+  if (rn == 36 && rec[0] == 1 && kn > 0) {
+    uint8_t h[32], seed[32], sig[64];
+    tf_sha256(key, kn, h);
+    char hx[65], nonce[32], text[200], a64[300], s64[100];
+    tf_hex_encode(h, 32, hx);
+    tf_b64url(rec + 4, 16, nonce);
+    const int n = snprintf(text, sizeof text, "quranlab-time 1\n%s\n%s\n%lld\n", nonce, hx, t);
+    stream_bytes("quranlab-test-signing-seed", seed, 32);
+    tf_ed25519_sign(sig, (const uint8_t *)text, (size_t)n, seed);
+    tf_b64url((const uint8_t *)text, (size_t)n, a64);
+    tf_b64url(sig, 64, s64);
+    snprintf(out, cap, "%s.%s", a64, s64);
+  }
+  free(rec);
+  free(key);
 }
 static void fake_reset(int mode) {
   if (!g_f_lock_ready) {
@@ -1402,7 +1493,7 @@ static int t_flow(const char *fixture, const char *work) {
     if (c) tf_client_destroy(c);
   }
 
-  /* the 4.0 config (qlab-api sdk4-server): a build without a key id is not one for 4.0, nothing is fetched */
+  /* the 4.0 config (the API server's, 18.4.5): a build without a key id is not one for 4.0, nothing is fetched */
   fake_reset(LEASE_OK);
   g_f.cfg = "config_nokid";
   snprintf(w, sizeof w, "%s/nokid", work);
@@ -1437,7 +1528,13 @@ static int t_flow(const char *fixture, const char *work) {
   m = c ? tf_client_model(c, NULL) : NULL;
   CHECK(g_f.leases == 1 && g_f.n_named == 1 && g_f.named[0] == 0, "piece: the first lease asks under no piece (%d)", g_f.named[0]);
   set_clock(iat + 13 * 3600, 5000000 + (13 * 3600 - 60) * 1000LL, "boot-piece");
-  for (int t = 0; t < 4 && c; ++t) tf__store_tick(c); /* leases 2 to 5: pieces 8, 8, 8 and the bad one handed */
+  /* 4.1.0 (UPDATE_41.md 44.6 item 5): no lease within 30 minutes of a good one: the SDK's own clock 30 minutes on at each */
+  const long long sdk0 = (long long)time(NULL);
+  for (int t = 0; t < 4 && c; ++t) {
+    tf__now_override = sdk0 + (t + 1) * 1801LL;
+    tf__store_tick(c); /* leases 2 to 5: pieces 8, 8, 8 and the bad one handed */
+  }
+  tf__now_override = 0;
   int any = 0;
   for (int i = 0; i < g_f.n_named; ++i) any |= g_f.named[i] != 0;
   CHECK(g_f.leases == 5 && !any, "piece: without a model open no handed piece comes into force (leases %d, every ask under none: %s)",
@@ -1453,9 +1550,9 @@ static int t_flow(const char *fixture, const char *work) {
   }
   if (c) tf_client_destroy(c);
   /* an installed app whose launch's first config answer refuses (a key revoked, an app blocked) while the next would
-   * serve: the app gets the refusal's own error (invalid_key, server_rejected). Stage B in production (11-18) saw a
-   * launch whose model call then said download_failed "network calls are stopped for this launch" after a 401 and a
-   * 304 from two isolates in the minute after the change; this stand-in does not reproduce that interleaving yet */
+   * serve: the app gets the refusal's own error (invalid_key, server_rejected). A launch whose model call then said
+   * download_failed "network calls are stopped for this launch", after a 401 and a 304 from two server instances in the
+   * minute after the change, has been seen; this stand-in does not reproduce that interleaving yet */
   {
     const char *bodies[2] = {"{\"error\":\"invalid_token\",\"message\":\"token is invalid or expired\",\"reason\":\"key_revoked\"}",
                              "{\"error\":\"app_blocked\",\"message\":\"this app is blocked\",\"reason\":\"app_blocked\"}"};
@@ -1489,24 +1586,24 @@ static int t_flow(const char *fixture, const char *work) {
   return done("flow");
 }
 
-/* ------------------------------------------------------------------ the staging clock case */
-/* The staging run of 11-15 (qlab-staging evidence/c/clock.jsonl, its driver's clock mode): one boot id, the boot clock
- * moved by hand past lease 2's exp, offline, then online again 3 hours past it: the server answered /v1/model-key with
- * 200 and a new lease, and the model still failed with needs_connection. The new lease's iat and exp were the staging
- * server's real time (iat 1794781610, exp 1794867118), while the Core's clock, anchored at lease 1's iat and moved
- * only by the boot clock on that boot (18.4.7: now = last_now + the boot clock, never below floor), stood 3 hours past
- * lease 2's exp (1794877915): a lease is held to max(floor, iat), which was past its exp, so the Core refused it as
- * expired. The driver moved the device's clock and not the server's; on a real device the boot clock never runs ahead
- * of real time, so floor never passes the server's time and a lease answered after an expiry anchors at its own iat.
+/* ------------------------------------------------------------------ the clock case */
+/* A device clock moved by hand: one boot id, the boot clock moved past lease 2's exp, offline, then online again
+ * 3 hours past it. The server answered /v1/model-key with 200 and a new lease, and the model still failed with
+ * needs_connection. The new lease's iat and exp were the server's real time (iat 1794781610, exp 1794867118), while
+ * the Core's clock, anchored at lease 1's iat and moved only by the boot clock on that boot (18.4.7: now = last_now +
+ * the boot clock, never below floor), stood 3 hours past lease 2's exp (1794877915): a lease is held to max(floor,
+ * iat), which was past its exp, so the Core refused it as expired. Only the device's clock was moved, not the server's;
+ * on a real device the boot clock never runs ahead of real time, so floor never passes the server's time and a lease
+ * answered after an expiry anchors at its own iat.
  * Both here, on one boot, through the SDK and the test Core (step 1 through tf_client_model; steps 2 to 4 through the
  * Client's lease host, tf__pm_lease, which every model open calls: with the vector build on the device the SDK refuses
  * its three-token vocabulary before it would ask for a lease):
  *   1. a fresh install online: lease 1, the Core's clock at its iat;
  *   2. offline, the boot clock 2 h past exp: no lease request answered; with the grace of 18.4.7.1 (Core f006676)
  *      the attempt is unreachable and the open goes on in the lease's grace (it was needs_connection before);
- *   3. online 3 h past exp, the server's clock where it was (lease 1 answered again, as staging's was 3 h behind the
- *      driver's): 200, refused by the Core as expired: the staging case, reproduced. A 2xx whose lease the Core
- *      refuses is unreachable for the grace, so the open still goes on in it (staging's run had no grace yet);
+ *   3. online 3 h past exp, the server's clock where it was (lease 1 answered again, the server's clock 3 h behind the
+ *      device's): 200, refused by the Core as expired: the case above, reproduced. A 2xx whose lease the Core
+ *      refuses is unreachable for the grace, so the open still goes on in it (without the grace it would fail);
  *   4. the same moment, the server's clock moved on with the device's (the next lease, issued 30 h after the first):
  *      accepted, the Core's clock re-anchored at its iat, the lease valid. */
 static int t_lease_clock(const char *fixture, const char *work) {
@@ -1523,7 +1620,7 @@ static int t_lease_clock(const char *fixture, const char *work) {
   qlc_lease_status ls;
   /* 1 */
   fake_reset(LEASE_OK);
-  set_clock(iat + 60, b0, "boot-staging-clock");
+  set_clock(iat + 60, b0, "boot-clock-case");
   TfClient *c = flow_client(w);
   TfModel *m = c ? tf_client_model(c, NULL) : NULL;
   CHECK(!m && tf_last_error_code() == TF_ERR_MODEL_INCOMPATIBLE && g_f.leases == 1, "lease_clock 1: lease 1 accepted, the open reached (%s, leases %d)",
@@ -1716,9 +1813,9 @@ static int t_grace(const char *fixture, const char *vec, const char *work) {
   tf__pm_status(p, &ls);
   CHECK(rc == TF_ERR_NEEDS_CONNECTION && !tf__pm_grace(p, NULL), "grace: none at exp + 86400 (%s)", tf_error_name(rc));
   if (c) tf_client_destroy(c);
-  /* past the grace, a second open within the minute reuses the first attempt's outcome, and now its cause too (Stage B,
-   * production, 11-18: the reused one was reported as download, other, and a 503's reason lease_unavailable was kept in
-   * 16 bytes, so a grace open's report named it lease_unavailab): both opens fail download_failed with the cause lease,
+  /* past the grace, a second open within the minute reuses the first attempt's outcome, and its cause too (the reused
+   * one is not reported as download, other, and a 503's reason lease_unavailable is kept whole, not cut to the 16 bytes
+   * lease_unavailab): both opens fail download_failed with the cause lease,
    * lease_unavailable, the second with no request */
   {
     snprintf(w, sizeof w, "%s/reuse", work);
@@ -1817,8 +1914,8 @@ static int t_grace(const char *fixture, const char *vec, const char *work) {
     if (c) tf_client_destroy(c);
   }
   /* an open past exp while another thread's API call is in flight (the background refresh, a config refresh: each holds
-   * the client's lock for its request, up to 30 s): the open still waits at most its wait (Stage B, staging, 11-18: 32 s
-   * behind a hanging lease request, where the contract says 10; 1 s here) and opens in the grace */
+   * the client's lock for its request, up to 30 s): the open still waits at most its wait (never 32 s behind a hanging
+   * lease request, where the contract says 10; 1 s here) and opens in the grace */
   {
     snprintf(w, sizeof w, "%s/busy", work);
     grace_install(w, iat, b0);
@@ -1848,8 +1945,8 @@ static int t_grace(const char *fixture, const char *vec, const char *work) {
   }
   /* an open past exp while another thread's lease attempt is in flight (the background refresh at a launch; another
    * open): the open waits for it within its one wait, then counts it unreachable and opens in grace; the same open's
-   * next call reuses that outcome at once (Stage B, staging, 11-18: 10 s, then 10 s more for its own attempt, then the
-   * running one waited for again: 32 s) */
+   * next call reuses that outcome at once (not 10 s, then 10 s more for its own attempt, then the running one waited
+   * for again: 32 s in all) */
   {
     snprintf(w, sizeof w, "%s/busy2", work);
     grace_install(w, iat, b0);
@@ -1883,8 +1980,8 @@ static int t_grace(const char *fixture, const char *vec, const char *work) {
     if (c) tf_client_destroy(c);
   }
   /* a fresh install's lease request (no lease to fall back on): no answer at all is needs_connection (24.4 rule 1); an
-   * answer that began and then stalled is download_failed (rule 2), reported as lease, timeout (Stage B, staging, 11-18:
-   * it was needs_connection with the report download, network) */
+   * answer that began and then stalled is download_failed (rule 2), reported as lease, timeout (not needs_connection
+   * with the report download, network) */
   {
     int got[2] = {0, 0};
     for (int k = 0; k < 2; ++k) {
@@ -1908,7 +2005,7 @@ static int t_grace(const char *fixture, const char *vec, const char *work) {
   }
   /* a lease answer of 403 that is not the API's (an HTML page: a proxy, a firewall, a captive portal) is http, never a
    * refusal: a fresh install gets download_failed with the cause lease, http; the API's own JSON 403 stays a refusal,
-   * server_rejected with the cause refused (24.3, 24.4; Stage B, staging, 11-18: the HTML 403 read refused) */
+   * server_rejected with the cause refused (24.3, 24.4; the HTML 403 must not read refused) */
   {
     int got[2] = {0, 0};
     char why[2][24] = {"", ""};
@@ -2809,6 +2906,167 @@ static int t_recited(const char *work) {
   return done("recited");
 }
 
+/* 4.1.0, one ayah search per take, never two: a take the app reported is counted
+ * from its report and the Core's search never runs for it, at the take's end, after it, or in a restart's recovery; a
+ * take with no report waits for one (30 s, or the next take) and is searched then. The Core here has no recited index
+ * (no build): the searches are counted (tf__recited_searches), and a search finds nothing. */
+static long long os_app_ayahs(TfClient *c) {
+  char *b = tf__client_day_body(c);
+  const char *at = b ? strstr(b, "\"app_ayahs\":") : NULL;
+  const long long n = at ? atoll(at + 12) : 0;
+  free(b);
+  return n;
+}
+static int os_pending_cancelled(const char *work) {
+  char p[1200], *t = NULL;
+  size_t n = 0;
+  snprintf(p, sizeof p, "%s/core/recited.pending", work);
+  const int yes = !tf_read_file(p, &t, &n) && t && strstr(t, "\"cancelled\":true");
+  free(t);
+  return yes;
+}
+static int t_one_search(const char *work) {
+  rmrf(work);
+  tf_mkdirs(work);
+  days_key(1);
+  TfClient *c = test_client(work, NULL);
+  TfPm *p = c ? tf__pm(c) : NULL;
+  CHECK(p != NULL, "one_search: a Client with its Core (%s)", p ? "ok" : tf_last_error());
+  if (!p) {
+    if (c) tf__client_close(c);
+    days_key(0);
+    return done("one_search");
+  }
+  TfRecited fatiha, ikhlas, none;
+  memset(&fatiha, 0, sizeof fatiha);
+  memset(&ikhlas, 0, sizeof ikhlas);
+  memset(&none, 0, sizeof none);
+  fatiha.surah = 1, fatiha.ayah_from = 1, fatiha.ayah_to = 7;
+  ikhlas.surah = 112, ikhlas.ayah_from = 1, ikhlas.ayah_to = 4;
+  const int s0 = tf__recited_searches;
+  /* 1. reported during the take: counted from the report at its end, no search, the journal's take closed as cancelled */
+  tf__recited_report_pending(c, 0x1001, &ikhlas);
+  uint64_t open1 = 0;
+  tf__pm_lock(p);
+  qlc_recited_begin(tf__pm_core(p), 0x1001); /* the take in the Core's journal, as its begin put it there */
+  const int began = qlc_recited_open(tf__pm_core(p), &open1) == 1 && open1 == 0x1001;
+  tf__pm_unlock(p);
+  tf__recited_finish(c, p, NULL, 0x1001, &ikhlas, NULL);
+  CHECK(began && tf__recited_searches == s0 && tf__client_take_counted(c, 0x1001) && os_app_ayahs(c) == 4 && os_pending_cancelled(work),
+        "one_search 1: a take reported during it: its report counted (%lld), no search (%d), its journal take closed", os_app_ayahs(c),
+        tf__recited_searches - s0);
+  /* 2. no report at its end: the search waits; the report after the end still counts for the take, and no search runs */
+  tf__recited_wait(c, p, NULL, 0x2002);
+  qlc_recited_result res;
+  int r = tf__recited_claim(c, 0x2002, &res);
+  if (r == 1) tf__recited_app_take(c, p, 0x2002, &fatiha);
+  CHECK(r == 1 && tf__recited_searches == s0 && tf__client_take_counted(c, 0x2002) && os_app_ayahs(c) == 11,
+        "one_search 2: a report after the take, within its wait: counted for the take (%lld), no search (%d)", os_app_ayahs(c), tf__recited_searches - s0);
+  /* 3. no report within 30 s: the timer's search; a report after it is the late one, decided by the search's result */
+  tf__recited_wait(c, p, NULL, 0x3003);
+  tf__recited_due(c);
+  const int before = tf__recited_searches;
+  tf__recited_wait_s = 0;
+  tf__recited_due(c);
+  tf__recited_wait_s = 30;
+  r = tf__recited_claim(c, 0x3003, &res);
+  CHECK(before == s0 && tf__recited_searches == s0 + 1 && tf__client_take_counted(c, 0x3003) && r == 0 && !res.found,
+        "one_search 3: no report within its wait: one search, on the timer after 30 s (%d), the take counted, a later report sees its result (%d)",
+        tf__recited_searches - s0, r);
+  /* 4. the next take's begin: the waiting search runs first */
+  tf__recited_wait(c, p, NULL, 0x4004);
+  uint64_t next = 0;
+  tf__recited_begin(c, p, &next);
+  CHECK(tf__recited_searches == s0 + 2 && tf__client_take_counted(c, 0x4004) && tf__recited_claim(c, 0x4004, &res) == 0,
+        "one_search 4: the next take's begin searches the take that waited (%d)", tf__recited_searches - s0);
+  /* 5. the Client's end: whatever waits is searched */
+  tf__recited_wait(c, p, NULL, 0x5005);
+  tf__client_close(c);
+  CHECK(tf__recited_searches == s0 + 3, "one_search 5: the Client's end searches the take that waited (%d)", tf__recited_searches - s0);
+  /* 6. a restart: a take the app reported before the process ended is counted from the report in the recovery, never
+   * searched; one with no report is searched there */
+  c = test_client(work, NULL);
+  p = c ? tf__pm(c) : NULL;
+  tf__recited_test_index_ok = 1;
+  if (p) {
+    tf__recited_report_pending(c, 0x6006, &fatiha);
+    const long long a0 = os_app_ayahs(c);
+    const int s6 = tf__recited_searches, f6 = tf__recited_finishes;
+    tf__recited_index(c, p, work, "{}", 2);
+    CHECK(tf__recited_searches == s6 && tf__recited_finishes == f6 && tf__client_take_counted(c, 0x6006) && os_app_ayahs(c) == a0 + 7 &&
+              os_pending_cancelled(work),
+          "one_search 6: a reported take recovered at the next start: its report counted, closed blank, no qlc_recited_finish at all (%d)",
+          tf__recited_finishes - f6);
+    tf__recited_report_pending(c, 0x7007, &none);
+    tf__recited_index(c, p, work, "{}", 2);
+    CHECK(tf__recited_searches == s6 + 1, "one_search 6: an unreported take recovered: searched once (%d)", tf__recited_searches - s6);
+    /* 9 (22.8 item 4): killed after the report was persisted and before the blank close: the next start closes the take blank,
+     * counts it from its report, and makes no qlc_recited_finish */
+    tf__recited_report_pending(c, 0xa00a, &ikhlas);
+    tf__pm_lock(p);
+    qlc_recited_begin(tf__pm_core(p), 0xa00a);
+    tf__pm_unlock(p);
+    const int f9 = tf__recited_finishes;
+    const long long a9 = os_app_ayahs(c);
+    tf__recited_index(c, p, work, "{}", 2);
+    uint64_t open9 = 0, open10 = 0;
+    tf__pm_lock(p);
+    const int o9 = qlc_recited_open(tf__pm_core(p), &open9);
+    tf__pm_unlock(p);
+    CHECK(tf__recited_finishes == f9 && tf__client_take_counted(c, 0xa00a) && os_app_ayahs(c) == a9 + 4 && o9 == 1 && open9 != 0xa00a &&
+              os_pending_cancelled(work),
+          "one_search 9: a report persisted, the blank close never came: closed blank at the next start, counted from its report, no "
+          "qlc_recited_finish (%d)",
+          tf__recited_finishes - f9);
+    /* 10 (22.8 item 4): the SDK's own blank take found open at a start is left as it is */
+    tf__recited_index(c, p, work, "{}", 2);
+    tf__pm_lock(p);
+    qlc_recited_open(tf__pm_core(p), &open10);
+    tf__pm_unlock(p);
+    CHECK(tf__recited_finishes == f9 && open10 == open9, "one_search 10: the SDK's blank take found open is left as it is (%d finish(es))",
+          tf__recited_finishes - f9);
+    /* a report that won the wait of take N, counted while take N+1 has begun: N+1's pending record and
+     * journal stay its own */
+    tf__recited_wait(c, p, NULL, 0x8008);
+    const int won = tf__recited_claim(c, 0x8008, &res);
+    uint64_t next2 = 0;
+    tf__recited_begin(c, p, &next2);
+    tf__recited_app_take(c, p, 0x8008, &ikhlas);
+    char want[40], pp[1200], *pt = NULL;
+    size_t pn = 0;
+    snprintf(want, sizeof want, "\"take\":\"%016llx\"", (unsigned long long)next2);
+    snprintf(pp, sizeof pp, "%s/core/recited.pending", work);
+    const int kept = next2 && !tf_read_file(pp, &pt, &pn) && pt && strstr(pt, want) && strstr(pt, "\"cancelled\":false");
+    free(pt);
+    CHECK(won == 1 && kept && tf__client_take_counted(c, 0x8008), "one_search 7: a late report of take N leaves take N+1's record and journal as they are");
+    /* a late report counts into its take's UTC day, not the day it came */
+    tf__recited_settle(c, 0);
+    const long long yesterday = (long long)time(NULL) - 86400;
+    tf__now_override = yesterday;
+    tf__recited_wait(c, p, NULL, 0x9009);
+    tf__now_override = 0;
+    char yday[11], yp[1200], *yt = NULL;
+    size_t yn = 0;
+    const time_t yt_t = (time_t)yesterday;
+    struct tm yg;
+#ifdef _WIN32
+    gmtime_s(&yg, &yt_t);
+#else
+    gmtime_r(&yt_t, &yg);
+#endif
+    strftime(yday, sizeof yday, "%Y-%m-%d", &yg);
+    if (tf__recited_claim(c, 0x9009, &res) == 1) tf__recited_app_take(c, p, 0x9009, &fatiha);
+    snprintf(yp, sizeof yp, "%s/telemetry-%s.json", work, yday);
+    const int in_its_day = !tf_read_file(yp, &yt, &yn) && yt && strstr(yt, "\"app_ayahs\":7");
+    free(yt);
+    CHECK(in_its_day, "one_search 8: a late report counts into its take's day (%s)", yday);
+  }
+  tf__recited_test_index_ok = 0;
+  if (c) tf__client_close(c);
+  days_key(0);
+  return done("one_search");
+}
+
 static int t_outcome(const char *work) {
   rmrf(work);
   tf_mkdirs(work);
@@ -3332,9 +3590,20 @@ static int t_conformance(const char *fixture, const char *list, const char *outp
 #include "tf40_load_tests.inc"
 #include "tf40_requests_tests.inc"
 #include "tf40_lifetime_tests.inc"
+#include "tf40_conn_tests.inc"
+#include "tf40_split_tests.inc"
+#include "tf40_hosts_send_tests.inc"
+#include "tf40_continuity_tests.inc"
+#include "tf40_api_tests.inc"
+#include "tf40_update_tests.inc"
+#include "tf40_per_ayah_tests.inc"
+#include "tf41_reference_tests.inc"
 
 int main(int argc, char **argv) {
   tf_http_set_transport(tf_test_net, NULL); /* no test reaches a host but this machine (tf_test_net.h) */
+  tf__ep_preconnect_on = 0; /* 4.0.5: the stand-ins count requests; tf40_conn turns it on where it checks it */
+  tf__client_resume_on = 0; /* 4.0.5 (38.5): no resume at a Client's start but where tf40_continuity checks it */
+  if (argc >= 4 && !strcmp(argv[1], "conn_bench")) return t_conn_bench(argv[2], atoi(argv[3]), argc >= 5 ? argv[4] : "both");
   if (argc < 4 && !(argc >= 3 && !strcmp(argv[1], "json_leak"))) {
     fprintf(stderr, "usage: tf40_tests <test> <vectors|fixture|-> <work dir> (see the file's comment)\n");
     return 2;
@@ -3351,6 +3620,7 @@ int main(int argc, char **argv) {
   if (!strcmp(t, "grace_vectors") && argc >= 5) return t_grace_vectors(argv[2], argv[3], argv[4]);
   if (!strcmp(t, "recited")) return t_recited(argv[3]);
   if (!strcmp(t, "outcome")) return t_outcome(argv[3]);
+  if (!strcmp(t, "one_search")) return t_one_search(argv[3]);
   if (!strcmp(t, "json_leak")) return t_json_leak();
   if (!strcmp(t, "learner")) return t_learner(argv[3]);
   if (!strcmp(t, "switches")) return t_switches(argv[2], argv[3]);
@@ -3375,6 +3645,18 @@ int main(int argc, char **argv) {
   if (!strcmp(t, "hosts") && argc >= 5) return t_hosts(argv[2], argv[3], argv[4]);
   if (!strcmp(t, "lifetime") && argc >= 4) return t_lifetime(argv[2], argv[3]);
   if (!strcmp(t, "lifetime_open") && argc >= 4) return t_lifetime_open(argv[2], argv[3]);
+  if (!strcmp(t, "conn")) return t_conn(argv[3]);
+  if (!strcmp(t, "split")) return t_split(argv[2], argv[3]);
+  if (!strcmp(t, "api")) return t_api(argv[2], argv[3]);
+  if (!strcmp(t, "api_net")) return t_api_net(argv[3]);
+  if (!strcmp(t, "split_net")) return t_split_net(argv[3]);
+  if (!strcmp(t, "hosts_send")) return t_hosts_send(argv[2], argv[3]);
+  if (!strcmp(t, "continuity") && argc >= 5) return t_continuity(argv[2], argv[3], argv[4]);
+  if (!strcmp(t, "update")) return t_update(argv[2], argv[3]);
+  if (!strcmp(t, "update_outcomes")) return t_update_outcomes(argv[2]);
+  if (!strcmp(t, "per_ayah")) return t_per_ayah(argv[2], argv[3]);
+  if (!strcmp(t, "reference") && argc >= 5) return t_reference(argv[2], argv[3], argv[4]);
+  if (!strcmp(t, "reference_pack") && argc >= 6) return t_reference_pack(argv[2], argv[3], argv[4], argv[5]);
   fprintf(stderr, "unknown test %s\n", t);
   return 2;
 }

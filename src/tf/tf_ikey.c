@@ -99,8 +99,8 @@ const uint8_t *tf__ikey_spki(const TfIkey *k, int which, size_t *n) {
   if (n) *n = 91;
   if (!k) return NULL;
   /* the signing key: a file key store's pending key while an attest is under way, since it signs that attest
-   * (tf__ikey_sign) and is the signing key after the commit (Stage B, production, 11-18: the old key was named here, so
-   * the server could not verify install_sig and refused every Linux install's first attest, 401 install_sig_invalid) */
+   * (tf__ikey_sign) and is the signing key after the commit (with the old key named here, the server could not verify
+   * install_sig and would refuse every Linux install's first attest, 401 install_sig_invalid) */
   if (which == 1) return k->kind == TF_IKEY_FILE && k->pending.set ? k->spki_pending : k->spki_sign;
   return which == 2 ? (k->pending.set ? k->spki_pending : NULL) : k->spki_agree;
 }

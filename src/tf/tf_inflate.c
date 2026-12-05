@@ -22,6 +22,11 @@ typedef struct {
   unsigned long long total;
   unsigned crc;
   int err;
+  /* 4.1.0: the decoded bytes go to a sink in place of a file, at most cap of them (0: any) */
+  void (*sink)(void *user, const void *p, size_t n);
+  void *user;
+  unsigned long long cap;
+  int over;
 } Inf;
 
 static unsigned crc_tab[256];
@@ -52,15 +57,23 @@ static unsigned getbits(Inf *s, int n) {
   s->bitcount -= n;
   return v;
 }
+static void emit(Inf *s, unsigned n) {
+  if (s->sink) s->sink(s->user, s->win, n);
+  else if (fwrite(s->win, 1, n, s->out) != n) s->err = 1;
+}
 static void put(Inf *s, unsigned char b) {
+  if (s->cap && s->total >= s->cap) { /* one byte past what the caller takes: decoding stops */
+    s->over = s->err = 1;
+    return;
+  }
   s->win[s->wpos++ & 32767] = b;
   s->crc = crc_tab[(s->crc ^ b) & 0xff] ^ (s->crc >> 8);
   s->total++;
-  if ((s->wpos & 32767) == 0 && fwrite(s->win, 1, 32768, s->out) != 32768) s->err = 1;
+  if ((s->wpos & 32767) == 0) emit(s, 32768);
 }
 static void flush_out(Inf *s) {
   const unsigned n = s->wpos & 32767;
-  if (n && fwrite(s->win, 1, n, s->out) != n) s->err = 1;
+  if (n) emit(s, n);
 }
 
 static int build(Tree *t, const unsigned char *lengths, int num) {
@@ -148,16 +161,9 @@ static int dynamic(Inf *s, Tree *lt, Tree *dt) {
   return 0;
 }
 
-/* in: a .gz file; out: the decoded file. 0, or -1 for a malformed stream (CRC-32 and length checked). */
-int tf_gunzip_file(const char *in_path, const char *out_path) {
-  crc_init();
-  Inf *s = (Inf *)calloc(1, sizeof *s);
-  if (!s) return -1;
-  s->crc = 0xffffffffu;
-  s->in = fopen(in_path, "rb");
-  s->out = s->in ? fopen(out_path, "wb") : NULL;
+/* s->in decoded to s->out or s->sink: 0, or -1 for a malformed stream (CRC-32 and length checked) */
+static int gunzip(Inf *s) {
   int rc = -1;
-  if (!s->in || !s->out) goto done;
   unsigned char h[10];
   if (fread(h, 1, 10, s->in) != 10 || h[0] != 0x1f || h[1] != 0x8b || h[2] != 8) goto done;
   const int flg = h[3];
@@ -179,7 +185,7 @@ int tf_gunzip_file(const char *in_path, const char *out_path) {
       s->bitcount = 0;
       const unsigned len = (unsigned)(getbyte(s) | getbyte(s) << 8), nlen = (unsigned)(getbyte(s) | getbyte(s) << 8);
       if ((len ^ 0xffffu) != nlen) goto done;
-      for (unsigned i = 0; i < len && !s->eof; ++i) put(s, (unsigned char)getbyte(s));
+      for (unsigned i = 0; i < len && !s->eof && !s->err; ++i) put(s, (unsigned char)getbyte(s));
     } else if (type == 1) {
       unsigned char l[288 + 32];
       memset(l, 8, 144);
@@ -209,9 +215,37 @@ int tf_gunzip_file(const char *in_path, const char *out_path) {
   }
   rc = s->err ? -1 : 0;
 done:
+  return rc;
+}
+/* in: a .gz file; out: the decoded file. 0, or -1 for a malformed stream (CRC-32 and length checked). */
+int tf_gunzip_file(const char *in_path, const char *out_path) {
+  crc_init();
+  Inf *s = (Inf *)calloc(1, sizeof *s);
+  if (!s) return -1;
+  s->crc = 0xffffffffu;
+  s->in = fopen(in_path, "rb");
+  s->out = s->in ? fopen(out_path, "wb") : NULL;
+  int rc = s->in && s->out ? gunzip(s) : -1;
   if (s->in) fclose(s->in);
   if (s->out && fclose(s->out)) rc = -1;
   if (rc) remove(out_path);
+  free(s);
+  return rc;
+}
+/* 4.1.0: a .gz file decoded to sink in pieces, at most cap bytes (0: any). 0; -1 for a stream that
+ * cannot be read or is malformed; -2 when it decodes to more than cap bytes (decoding stops at cap + 1). */
+int tf_gunzip_sink(const char *in_path, unsigned long long cap, void (*sink)(void *user, const void *p, size_t n), void *user) {
+  crc_init();
+  Inf *s = (Inf *)calloc(1, sizeof *s);
+  if (!s) return -1;
+  s->crc = 0xffffffffu;
+  s->sink = sink;
+  s->user = user;
+  s->cap = cap;
+  s->in = fopen(in_path, "rb");
+  int rc = s->in ? gunzip(s) : -1;
+  if (rc && s->over) rc = -2;
+  if (s->in) fclose(s->in);
   free(s);
   return rc;
 }

@@ -452,6 +452,42 @@ int tf_ed25519_verify(const uint8_t sig[64], const uint8_t *msg, size_t n, const
   return memcmp(sig, t, 32) == 0;
 }
 
+/* RFC 8032 Ed25519 signing (the stand-in servers of the tests sign as Quran Lab's server does: the server's signed time,
+ * PROTECTED_MODEL.md 18.4.7.4; the SDK itself never signs) */
+void tf_ed25519_sign(uint8_t sig[64], const uint8_t *msg, size_t n, const uint8_t seed[32]) {
+  init_consts();
+  uint8_t d[64], pk[32], r[64], h[64];
+  gf p[4];
+  tf_sha512(seed, 32, d);
+  d[0] &= 248;
+  d[31] &= 127;
+  d[31] |= 64;
+  scalarbase(p, d);
+  pack(pk, p);
+  Sha512 c;
+  sha512_init(&c);
+  sha512_update(&c, d + 32, 32);
+  sha512_update(&c, msg, n);
+  sha512_final(&c, r);
+  reduce(r);
+  scalarbase(p, r);
+  pack(sig, p);
+  sha512_init(&c);
+  sha512_update(&c, sig, 32);
+  sha512_update(&c, pk, 32);
+  sha512_update(&c, msg, n);
+  sha512_final(&c, h);
+  reduce(h);
+  int64_t x[64];
+  for (int i = 0; i < 64; ++i) x[i] = 0;
+  for (int i = 0; i < 32; ++i) x[i] = (uint64_t)r[i];
+  for (int i = 0; i < 32; ++i)
+    for (int j = 0; j < 32; ++j) x[i + j] += h[i] * (uint64_t)d[j];
+  modL(sig + 32, x);
+  memset(d, 0, sizeof d);
+  memset(r, 0, sizeof r);
+}
+
 /* ------------------------------------------------------------------ hex, base64 */
 static int hexval(int c) {
   if (c >= '0' && c <= '9') return c - '0';

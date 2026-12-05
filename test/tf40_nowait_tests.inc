@@ -80,6 +80,7 @@ static int nw_installed(const char *work, const char *build, const char *context
   }
   return n;
 }
+static int nw_trial_nomem(int stage) { return stage == TF_TRIAL_OPEN ? QLC_E_NOMEM : 0; }
 static int nw_current(const char *work, const char *build) {
   char p[1200];
   snprintf(p, sizeof p, "%s/models/current.json", work);
@@ -191,9 +192,20 @@ static int t_no_wait(const char *flow40, const char *nowait40, const char *vecdi
       g_f.fx = two;
       nw_forget();
       nw_net(conn);
+      /* 4.1.0 (UPDATE_41.md 44.3): the prefetch's trial, with no model open: its open out of memory (the test's hook: the
+       * stand-in Core refuses the vector build's manifest, which would fail it), not now */
+      tf__trial_test_open = nw_trial_nomem;
       code = tf_client_prefetch(c, NULL);
-      CHECK(code == 0 && nw_asked(b2) >= 4 && nw_files("c16_l64") == 3 && nw_current(w, b2), "%s: the newer build downloaded on the %s network (%s, %d requests)",
-            name, conn, tf_error_name(code), nw_asked(b2));
+      tf__trial_test_open = NULL;
+      /* installed, and current only after a trial passed and the next open switched: the first build stays current */
+      char rec[1200], *rt = NULL;
+      size_t rn = 0;
+      snprintf(rec, sizeof rec, "%s/models/%s.install", w, b2);
+      const int installed = !tf_read_file(rec, &rt, &rn) && rt && !strncmp(rt, "installed ", 10);
+      free(rt);
+      CHECK(code == 0 && nw_asked(b2) >= 4 && nw_files("c16_l64") == 3 && installed && nw_current(w, b1),
+            "%s: the newer build downloaded and installed on the %s network, the first still current until a trial open (%s, %d requests)", name, conn,
+            tf_error_name(code), nw_asked(b2));
     } else {
       CHECK(0, "%s: a call this test does not know (%s)", name, call);
     }

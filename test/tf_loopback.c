@@ -37,6 +37,11 @@ struct TfLbServer {
   int nheld;
   TfLbHandler h;
   void *user;
+  /* 4.0.5: keep-alive mode (tf_lb_start_keepalive): connections stay open between answers */
+  int keepalive;
+  lb_sock conns[16];
+  int nconns;
+  volatile int accepts, drop_idle;
 #ifdef _WIN32
   HANDLE t;
 #else
@@ -80,7 +85,11 @@ int tf_lb_closed_port(void) {
 }
 static void send_all(lb_sock c, const char *p, size_t n) {
   while (n) {
+#ifdef MSG_NOSIGNAL
+    const int k = send(c, p, (int)(n > 65536 ? 65536 : n), MSG_NOSIGNAL); /* a client that closed is no SIGPIPE */
+#else
     const int k = send(c, p, (int)(n > 65536 ? 65536 : n), 0);
+#endif
     if (k <= 0) return;
     p += k;
     n -= (size_t)k;
@@ -108,7 +117,7 @@ const char *tf_lb_header(const TfLbRequest *q, const char *name, char *out, size
   }
   return out;
 }
-static void serve_one(TfLbServer *s, lb_sock c) {
+static int serve_one(TfLbServer *s, lb_sock c) {
   char *const buf = s->buf;
   size_t n = 0;
   /* a client that neither sends nor closes holds the server for 5 s at most */
@@ -129,7 +138,7 @@ static void serve_one(TfLbServer *s, lb_sock c) {
   }
   if (!end) {
     lb_close(c);
-    return;
+    return 0;
   }
   TfLbRequest *q = (TfLbRequest *)calloc(1, sizeof *q);
   TfLbAnswer *a = (TfLbAnswer *)calloc(1, sizeof *a);
@@ -137,8 +146,9 @@ static void serve_one(TfLbServer *s, lb_sock c) {
     free(q);
     free(a);
     lb_close(c);
-    return;
+    return 0;
   }
+  int kept = 0;
   const char *line_end = strstr(buf, "\r\n");
   sscanf(buf, "%15s %2047s", q->method, q->path);
   /* header lines, names in lower case */
@@ -174,8 +184,8 @@ static void serve_one(TfLbServer *s, lb_sock c) {
     reset_close(c);
   } else {
     char head[4096];
-    const int hl = snprintf(head, sizeof head, "HTTP/1.1 %d Stand-in\r\nContent-Length: %llu\r\nConnection: close\r\n%s\r\n", a->status,
-                            (unsigned long long)a->body_n, a->headers);
+    const int hl = snprintf(head, sizeof head, "HTTP/1.1 %d Stand-in\r\nContent-Length: %llu\r\n%s%s\r\n", a->status,
+                            (unsigned long long)a->body_n, s->keepalive ? "" : "Connection: close\r\n", a->headers);
     send_all(c, head, (size_t)hl);
     const size_t body = a->cut >= 0 && (size_t)a->cut < a->body_n ? (size_t)a->cut : a->body_n;
     if (a->body && body) send_all(c, a->body, body);
@@ -187,6 +197,8 @@ static void serve_one(TfLbServer *s, lb_sock c) {
       usleep(300000);
 #endif
       reset_close(c);
+    } else if (s->keepalive) {
+      kept = 1; /* the next request may come on it */
     } else {
 #ifdef _WIN32
       shutdown(c, SD_SEND);
@@ -203,6 +215,49 @@ static void serve_one(TfLbServer *s, lb_sock c) {
   free(q->body);
   free(q);
   free(a);
+  return kept;
+}
+/* an orderly end of a kept connection, as a server's idle timeout makes it */
+static void ka_close(lb_sock c) {
+#ifdef _WIN32
+  shutdown(c, SD_SEND);
+#else
+  shutdown(c, SHUT_WR);
+#endif
+  lb_close(c);
+}
+/* keep-alive mode: the listening socket and every open connection in one select; a request is answered on the
+ * connection it came on, one at a time */
+static void ka_round(TfLbServer *s) {
+  if (s->drop_idle) {
+    for (int i = 0; i < s->nconns; ++i) ka_close(s->conns[i]);
+    s->nconns = 0;
+    s->drop_idle = 0;
+  }
+  fd_set r;
+  FD_ZERO(&r);
+  FD_SET(s->fd, &r);
+  lb_sock top = s->fd;
+  for (int i = 0; i < s->nconns; ++i) {
+    FD_SET(s->conns[i], &r);
+    if (s->conns[i] > top) top = s->conns[i];
+  }
+  struct timeval tv = {0, 50000};
+  if (select((int)top + 1, &r, NULL, NULL, &tv) <= 0) return;
+  for (int i = 0; i < s->nconns;) {
+    if (FD_ISSET(s->conns[i], &r) && !serve_one(s, s->conns[i])) {
+      s->conns[i] = s->conns[--s->nconns]; /* the client closed it, or it was reset (serve_one closed it) */
+      continue;
+    }
+    ++i;
+  }
+  if (FD_ISSET(s->fd, &r)) {
+    lb_sock c = accept(s->fd, NULL, NULL);
+    if (c == LB_BAD) return;
+    s->accepts++;
+    if (s->nconns < 16) s->conns[s->nconns++] = c;
+    else lb_close(c);
+  }
 }
 #ifdef _WIN32
 static DWORD WINAPI lb_thread(LPVOID p) {
@@ -210,6 +265,7 @@ static DWORD WINAPI lb_thread(LPVOID p) {
 static void *lb_thread(void *p) {
 #endif
   TfLbServer *s = (TfLbServer *)p;
+  while (!s->stop && s->keepalive) ka_round(s);
   while (!s->stop) {
     fd_set r;
     FD_ZERO(&r);
@@ -270,6 +326,41 @@ TfLbServer *tf_lb_start_silent(void) {
   }
   return s;
 }
+TfLbServer *tf_lb_start_keepalive(TfLbHandler h, void *user) {
+  TfLbServer *s = (TfLbServer *)calloc(1, sizeof *s);
+  if (!s) return NULL;
+  s->h = h;
+  s->user = user;
+  s->keepalive = 1;
+  s->fd = lb_listen(&s->port, 1);
+  if (s->fd == LB_BAD) {
+    free(s);
+    return NULL;
+  }
+#ifdef _WIN32
+  s->t = CreateThread(NULL, 0, lb_thread, s, 0, NULL);
+  if (!s->t) {
+#else
+  if (pthread_create(&s->t, NULL, lb_thread, s)) {
+#endif
+    lb_close(s->fd);
+    free(s);
+    return NULL;
+  }
+  return s;
+}
+int tf_lb_accepts(const TfLbServer *s) { return s ? s->accepts : 0; }
+void tf_lb_drop_idle(TfLbServer *s) {
+  if (!s) return;
+  s->drop_idle = 1;
+  for (int i = 0; i < 100 && s->drop_idle; ++i) {
+#ifdef _WIN32
+    Sleep(10);
+#else
+    usleep(10000);
+#endif
+  }
+}
 int tf_lb_port(const TfLbServer *s) { return s ? s->port : 0; }
 void tf_lb_stop(TfLbServer *s) {
   if (!s) return;
@@ -281,6 +372,7 @@ void tf_lb_stop(TfLbServer *s) {
   pthread_join(s->t, NULL);
 #endif
   for (int i = 0; i < s->nheld; ++i) lb_close(s->held[i]);
+  for (int i = 0; i < s->nconns; ++i) lb_close(s->conns[i]);
   lb_close(s->fd);
   free(s);
 }

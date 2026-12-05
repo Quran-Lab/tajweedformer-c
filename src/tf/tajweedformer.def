@@ -45,6 +45,9 @@ EXPORTS
   tf_reference_fetch
   tf_reference_is_downloaded
   tf_reference_units
+  tf_reference_words
+  tf_reference_cross_ayah
+  tf_reference_names
   tf_session_backend
   tf_session_cancel
   tf_session_create

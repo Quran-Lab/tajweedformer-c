@@ -1,4 +1,4 @@
-/* SDK 4.0.2 under load (the Ramadan capacity model and the shedding rules, 2026-11-21), included by tf40_tests.c after
+/* SDK 4.0.2 under load (the Ramadan capacity model and the shedding rules), included by tf40_tests.c after
  * tf40_nowait_tests.inc.
  *
  *   tf40_tests load <fixture> <work>
