@@ -2,7 +2,9 @@
 report of the recited range with the app's outcome: TfRecitedOutcome, TfRecitedAyah,
 tf_session_report_recited_outcome, a function of its own since C has no optional arguments; and section 20's ask:
 TfAskKind, tf_sharing_shown, tf_sharing_open; SDK 4.0.2 adds 24.13's cause on the app's error: TfErrorCause,
-tf_last_error_cause).
+tf_last_error_cause; SDK 4.1.0 adds section 43's records of the reference pack: TfReferenceUnitFlags, TfReferenceMadd,
+TfReferenceForm, TfReferenceWord, TfReferenceWords, TfReferenceCrossAyah, tf_reference_words, tf_reference_cross_ayah,
+tf_reference_names).
 
   python test/api_scan.py        exit 1 with what differs
 
@@ -30,7 +32,8 @@ bad = []
 
 TYPES = """TfClient TfModel TfSession TfHeads TfBackend TfClientOptions TfClientOptionsExt TfSessionOptions TfChunk TfDecoded TfToken TfWord
 TfFrame TfHead TfEvent TfTokens TfCalibration TfReference TfClip TfSharing TfDiagnosis TfError
-TfModelOptions TfPrefetchOptions TfUnits TfConsentRequest TfRecitedOutcome TfRecitedAyah TfAskKind TfErrorCause""".split()
+TfModelOptions TfPrefetchOptions TfUnits TfConsentRequest TfRecitedOutcome TfRecitedAyah TfAskKind TfErrorCause
+TfReferenceUnitFlags TfReferenceMadd TfReferenceForm TfReferenceWord TfReferenceWords TfReferenceCrossAyah""".split()
 
 FUNCTIONS = """tf_version tf_last_error_code tf_last_error tf_last_error_fix tf_last_error_cause tf_error_name tf_error_fix tf_error_docs
 tf_decoded_json tf_heads_count tf_heads_name tf_heads_get tf_heads_greedy tf_heads_decoded
@@ -40,6 +43,7 @@ tf_model_close tf_model_id tf_model_version tf_model_build tf_model_info_json tf
 tf_model_tokens tf_model_token_count tf_model_token_name tf_model_token_id
 tf_model_calibration_json tf_model_calibration tf_model_calibration_number
 tf_model_reference tf_reference_is_downloaded tf_reference_fetch tf_reference_units
+tf_reference_words tf_reference_cross_ayah tf_reference_names
 tf_model_sample_clip_count tf_model_sample_clip tf_model_backend
 tf_session_create tf_session_listen tf_session_push tf_session_finish tf_session_heads tf_session_cancel
 tf_session_backend tf_session_report_recited tf_session_report_recited_outcome tf_session_destroy

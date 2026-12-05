@@ -952,7 +952,7 @@ static Rec *rec_open(TfClient *c, Share *s, int rate, const char *route, const c
   /* active before its folder exists, so an upload pass that can see the folder knows that a capture owns it. It
    * was marked after the folder and session.json: a pass that looked in between took the opening recording for
    * one a crash left, closed it at its last whole page, and once those segments were up deleted the folder under
-   * the capture, whose next write failed and lost the take (4.0.0 to 4.0.1; found in CI, 2026-11-21). The pass's
+   * the capture, whose next write failed and lost the take (4.0.0 to 4.0.1; found in CI). The pass's
    * sweep could also delete such a folder before its stamp was written. */
   set_active(s, x->id, 1);
   if (!dir || !body || tf_mkdirs(dir) || write_text(s, x->id, "stamp", stamp) || write_text(s, x->id, "session.json", body)) {

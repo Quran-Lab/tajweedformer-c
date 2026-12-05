@@ -3,10 +3,10 @@
  * system's transport (WinHTTP, libcurl); a request to any other host fails as no connection and never leaves the
  * process. So no test reaches Quran Lab's hosts, the standbys or anyone else's, whatever key or hosts its client has.
  *
- * Why (2026-11-21): seven tf40_tests tests (lease, clock, container, attest, recited, outcome, grace_vectors) made
- * clients with the made-up key qlk_v1_test_... and no stand-in host, and with the system's transport each run sent 41
- * POST /v1/attest to api.quranlab.ai (401 every time). Those runs opened bad_key_probing incidents on the networks of
- * the CI machine and of the PC. Every test passes the same without the network.
+ * Why: seven tf40_tests tests (lease, clock, container, attest, recited, outcome, grace_vectors) make clients with
+ * the made-up key qlk_v1_test_... and no stand-in host, and with the system's transport each run would send 41
+ * POST /v1/attest to api.quranlab.ai (401 every time), which the API counts as bad-key probing (bad_key_probing) from
+ * the test machine's network. Every test passes the same without the network.
  *
  * Tests only; never part of the library. */
 #ifndef TF_TEST_NET_H

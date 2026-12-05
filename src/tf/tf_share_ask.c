@@ -22,7 +22,7 @@
 #define HOUR_MS 3600000LL
 #define DAY_MS 86400000LL
 #define MINUTE_MS 60000LL
-#define HARD_MAX_ASKS 3 /* Quran Lab's permanent rule: three asks per install, ever */
+#define HARD_MAX_ASKS 3 /* a fixed rule: three asks per install, ever (a config may lower it, never raise it) */
 
 static const int kDefaults[7] = {3, 24, 14, 30, 7, 10, 60}; /* first_min_sessions, first_min_hours, reask_days x2, reask_sessions x2, good_session_min_s */
 

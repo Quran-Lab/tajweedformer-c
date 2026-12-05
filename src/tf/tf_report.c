@@ -258,6 +258,8 @@ void tf__cause_retries(int n) {
   if (t_cause.set) t_cause.retries = n < 0 ? -1 : n > 1000 ? 1000 : n;
 }
 const char *tf__cause_reason(void) { return t_cause.set ? t_cause.reason : ""; }
+const char *tf__cause_stage(void) { return t_cause.set ? t_cause.stage : ""; }
+int tf__cause_status(void) { return t_cause.set ? t_cause.status : 0; }
 
 /* 1 when the cause can lead to this code (24.4) on some state of the device */
 static int fits(const Cause *k, const char *name) {
@@ -310,8 +312,8 @@ void tf__cause_transport(const char *stage, int status) {
   const int kind = tf__http_failure(&name, &code);
   const int dl = is(stage, "download") || is(stage, "manifest");
   /* 24.3: `timeout` is an answer that began and then stalled; a time limit reached before any answer (no status) is
-   * `network`, like every request that got no answer (until 11-18 it read `timeout`, which 24.4 maps to download_failed
-   * while the call failed with needs_connection, so the report lost its cause and read download, network: Stage B) */
+   * `network`, like every request that got no answer (were it read as `timeout`, which 24.4 maps to download_failed
+   * while the call fails with needs_connection, the report would lose its cause and read download, network) */
   const char *reason = kind == TF__FAIL_TIMEOUT ? (status > 0 ? "timeout" : "network")
                        : kind == TF__FAIL_ANSWER ? "invalid_answer" : kind == TF__FAIL_CANCELLED && dl ? "aborted" : "network";
   tf__cause(stage, reason, kind == TF__FAIL_ANSWER ? status : 0, name, code);

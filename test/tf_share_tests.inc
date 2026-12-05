@@ -1,6 +1,6 @@
 /* Included by tf_tests.c: the shared-session upload (PLATFORM_CLIENT.md section 10). The codec against the web
  * SDK's encode vector, the 48 kHz
- * resampler's contract, and the upload through the library's API against a stub qlab-api and R2 (a test HTTP
+ * resampler's contract, and the upload through the library's API against a stub API server and R2 (a test HTTP
  * transport): presigned batches of 20, the next batch at 5 left, a 403 PUT asked again, PUTs with content-type
  * audio/ogg only, a session left by a crash recovered and uploaded at the next launch, sharing off aborting the PUT
  * in flight and deleting the queue, and contributor_key_mismatch rotating the contributor. */
@@ -137,7 +137,7 @@ static int codec_tests(const char *vdir, const char *dir) {
   return fails ? 1 : 0;
 }
 
-/* ------------------------------------------------------------------ the stub qlab-api and R2 */
+/* ------------------------------------------------------------------ the stub API server and R2 */
 typedef struct {
   char id[33];
   uint8_t *seg[400];
@@ -606,7 +606,7 @@ static int upload_tests(const char *dir) {
         "bitrate call: %d", tf__sharing_bitrate(c));
   tf__client_close(c);
 
-  /* E, section 26 (ONE_SHEET_40.md 26.1 rule 4 and 26.4; Quran Lab's rule: never ask again): a 3.x install whose
+  /* E, section 26 (ONE_SHEET_40.md 26.1 rule 4 and 26.4: a yes is never asked again): a 3.x install whose
    * learner said yes on the guardian sheet of an app made for children moves to 4.0, which has no such sheet. The
    * sharing.json is the one 3.1 writes for it, "guardian":true. 4.0 reads it as granted: no ask at the good moments
    * that follow, the next take uploads, and "guardian" is written back as it was (4.0 never reads it). */
@@ -653,7 +653,7 @@ static int upload_tests(const char *dir) {
 
   /* F: sharing that comes on in a running app uploads in that process: no tf__sharing_outbox_resume and no
    * tf__sharing_outbox_wait (both start the uploader, so the cases above never saw that a yes left the uploader
-   * stopped until the next launch; production 11-19). The settings switch (tf_sharing_set_on) first, then the
+   * stopped until the next launch). The settings switch (tf_sharing_set_on) first, then the
    * sheet's yes (an ask due at a good moment, on screen, answered: tf_sharing_shown, tf_sharing_answer), each on a
    * client that has no uploader running yet. */
   for (int k = 0; k < 2; ++k) {
@@ -691,7 +691,7 @@ static int upload_tests(const char *dir) {
    * captured yet) sees a capture that owns it, and the take goes up whole. The pass is held at that look until three
    * segments have closed, then goes on. Until 4.0.1 the recording was marked as captured only after its folder was
    * written, so such a pass took it for one a crash left: it closed it at its last whole page, sent those segments,
-   * deleted the folder under the capture, and the take was lost ("shared 0 ms"; public CI, 2026-11-21). */
+   * deleted the folder under the capture, and the take was lost ("shared 0 ms"; found in CI). */
   {
     stub_reset();
     char *dg = tf_path_join(dir, "g");

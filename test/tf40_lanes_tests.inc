@@ -138,7 +138,7 @@ static int lanes_hook(void *user, const char *manifest, size_t n, const TfJson *
   (void)manifest;
   (void)n;
   (void)m;
-  tf__sleep_ms(300); /* the install key, the attest and the lease: Windows' TPM key took 1.5 s in Stage B */
+  tf__sleep_ms(300); /* the install key, the attest and the lease: Windows' TPM key takes about 1.5 s */
   g_l.hook_over = 1;
   if (!g_lanes_hook_base) return tf__fail(TF_ERR_SERVER_REJECTED, "the stand-in lease route refused");
   snprintf(base, cap, "%s", g_lanes_hook_base);

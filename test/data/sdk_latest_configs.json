@@ -5,8 +5,8 @@
  "configs": [
   {
    "name": "newer",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.4\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
-   "signature": "ed25519=iduXGD3cjdGpWI0nMTDDOULgc/vcZZYXNFFkjUs8+3yamdqQVTkjNsK7cPN1PLKCbMUDLDoft4b/3wwCRm1IBw=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.1\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
+   "signature": "ed25519=ncMZQAGhrNQHVdwpOPUpPntxFTE3ex9viVLo8XeZ1UhUDouecr4iJnmxc71bhdXJWCGmIm9CIsU58he9Ia50CQ=="
   },
   {
    "name": "newer major",
@@ -15,8 +15,8 @@
   },
   {
    "name": "equal",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.3\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
-   "signature": "ed25519=hCqQ/BG8hgSyZYzDXYG3DlBSrIVgSHrkiF4BUaMyp4LA9+agKr4Byd07e8posxf6v3a62pr4rI6ptshp6pH0BQ=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.0\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
+   "signature": "ed25519=npTu9UVa/RFPWITKEzZImhPzAHvk03xPXQ016Fhj8PgNoJqqyHmsng6ea11Y896oQ5uiUI+1gdCK2pXVBgsQCQ=="
   },
   {
    "name": "older",
@@ -35,8 +35,8 @@
   },
   {
    "name": "prerelease version",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.4-beta\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
-   "signature": "ed25519=2yPP9n0aWjAFPYZaK/KBce/1n1YBN2b5pnd7SNPzG8o7WAHpktuygIKyDod1qd8VkG/04XLRtCWb1ylzcXTCDw=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.1-beta\",\"severity\":\"recommended\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
+   "signature": "ed25519=3U/V+EmZG1sUSBoc0KhNQ/4EDFwfdKoC60kimvlLFQpveOQpm8R0lNFWKrCo1HXaILHwEedPZl3D5CBr3bgvCQ=="
   },
   {
    "name": "empty version",
@@ -50,23 +50,23 @@
   },
   {
    "name": "no severity",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.4\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
-   "signature": "ed25519=iQ7nmQ/oqWgqo1R3qggRe+Om1YGOWlGrGLuQ5+yc76pKtrdUJmiYsqRXxWPaZnO5qFdCiITYePe3WIcHRZU/BQ=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.1\",\"url\":\"https://github.com/Quran-Lab/tajweedformer-c/releases\"}}",
+   "signature": "ed25519=6Nmrm1peafUNelQ8UwnTL4FADe+DnwRpeKkXuYkERxiSbKSPYLy6WexASp13ZHS+0mAjYS+segWUaHdrG5M+Cg=="
   },
   {
    "name": "no url",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.4\",\"severity\":\"recommended\"}}",
-   "signature": "ed25519=x96LNpbA5ydjq89v+5jq4JXMytL4IkzO1KQ907jzRl1PwCKz9buLELLMZVHPA3xdR+ssbrFj6qoJti2+EFlWBA=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.1\",\"severity\":\"recommended\"}}",
+   "signature": "ed25519=qsKECMYwDeNu5JjK42SLaTBf4D5RL/QRLZdWSe2J0mX3JeC95o2lpsd+ptp5Ge56r+X74qHsUoWgrTiYRn29Cw=="
   },
   {
    "name": "url not a string",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.0.4\",\"severity\":\"recommended\",\"url\":[\"x\"]}}",
-   "signature": "ed25519=VGyAU5wtZit0e4mYJpn0PDLy5QgAiL/9Gox05EJ5iby3AN/WFcxYGhlBUM7nYnzbYoeNKcXDWsMRyzkoHjR/Dw=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":{\"version\":\"4.1.1\",\"severity\":\"recommended\",\"url\":[\"x\"]}}",
+   "signature": "ed25519=AWvgNM5XkORMC9+7wD5eqPlIxZNxIfitXBPu+8nLuKsZERLohrZMqUNbrAcG+G7p6W9YeTzHJMPFn3lBgx3GAg=="
   },
   {
    "name": "not an object",
-   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":\"4.0.4\"}",
-   "signature": "ed25519=9RBk1NyG0l6QmdrdL1mXB28Wc/glKpHtX2S1a4FjIj8ckTAFtr2GGrkn/r4C2+KXeRxUc+2Xa5fJH/4QA3GXBw=="
+   "body": "{\"v\":1,\"app\":\"linux:org.example.Latest\",\"issued_at\":1794182400,\"expires_at\":4102444800,\"flags\":{\"analytics\":true,\"contributions\":false},\"inference\":{\"context\":\"c16_l64\"},\"sdk_latest\":\"4.1.1\"}",
+   "signature": "ed25519=8Pdvx2OFnla0L2TelHw1A7Z/yrCrGtGF3hSgV8wnB9SX5JV3rI5L96uxNh1uLIuBz36ppzIRNUqBbgJjIJ9tAQ=="
   },
   {
    "name": "null",

@@ -74,6 +74,7 @@ struct TfClient {
   void *sharing;       /* tf_sharing.c's state */
   void *share;         /* tf_share.c's uploader */
   TfMutex lock;        /* the uploader thread and the app's thread share the token and the config */
+  TfMutex tklock;      /* one token renewal at a time, never under `lock` (its request runs with no Client lock held) */
   /* telemetry deltas: tlock guards the day's counts and the sealing (disk only), send_lock one sender at a time */
   TfMutex tlock, send_lock;
   long long last_seal; /* when the last delta was sealed (the 15-minute send point) */
@@ -84,13 +85,18 @@ struct TfClient {
   TfCond tcv;
   TfThread tth;
   int t_on, t_quit, t_send;
+  int t_force;          /* 4.0.5 (34.9.2): the send after a download goes at once, whatever the backoff */
+  long long t_send_after; /* and, for a failed download, not before its error report exists (the next second) */
   long long next_tick; /* SDK 4.0: the next Core tick (every TF_CORE_TICK_S) */
   int latest_logged;   /* the sdk_latest line was logged (once per client) */
   char latest[24];     /* the SDK release the config in force names (sdk_latest.version), "" when none */
   void *pm;            /* SDK 4.0: the protected model's host (tf_lease.c): the Core, the install keys */
   int answered;        /* the server answered an authenticated request of this client with a success */
   uint8_t sess_counted[4320], sess_judged[4320]; /* the analytics session's measured and judged ayahs (surah * 300 + ayah) */
+  TfMutex rlock;       /* 4.1.0: the take whose ayah search waits for the app's report (tf_recited.c) */
+  TfRecitedWait rwait;
   int config_fresh;    /* the config in force was fetched or confirmed (304) by this client */
+  volatile long long net_down; /* 4.1.0 (44.6 item 1): when an API request last got no answer from any host (0: answered since) */
   /* 4.0.1, ENDPOINTS_40.md (section 28): the hosts of each role, their order and the sticky host, for this process */
   TfEndpoints *ep;
   unsigned config_gen, ep_gen; /* the config in memory changed / the one the lists were made from */
@@ -98,6 +104,8 @@ struct TfClient {
   /* 4.0.1, APP_VERSION_40.md (section 27): app_version and app_build as the config request carries them, cleaned
    * once when the Client is made; "" leaves the parameter out */
   char q_version[33], q_build[33];
+  double created_at; /* 4.0.5 (38.8): tf__now_s at the Client's creation (resume_ms runs from it) */
+  int launch_new; /* 4.0.5 (API_40.md 37.5 item 3): this launch is the install's first (its register says new_install) */
 };
 
 /* ------------------------------------------------------------------ small helpers */
@@ -122,6 +130,7 @@ static void day_utc(char out[11], long long offset_s) {
 }
 
 const char *tf__client_dir(const TfClient *c) { return c->dir; }
+double tf__client_created_at(const TfClient *c) { return c ? c->created_at : 0; }
 const char *tf__client_app(const TfClient *c) { return c->app_id; }
 const char *tf__client_platform(const TfClient *c) { return c->platform; }
 const char *tf__client_api(const TfClient *c) { return c->api; }
@@ -165,6 +174,11 @@ static void query_value(TfBuf *b, const char *name, const char *v) {
   }
 }
 volatile int *tf__client_cancel_flag(TfClient *c) { return &c->cancel; }
+/* 4.1.0 (44.6 item 1): the last API request got no answer from any host less than 10 minutes ago, and none answered since */
+int tf__client_offline(TfClient *c) {
+  const long long at = c ? __atomic_load_n(&c->net_down, __ATOMIC_SEQ_CST) : 0;
+  return at > 0 && now_unix() - at < 600 && now_unix() >= at;
+}
 void tf__client_set_download_protocol(TfClient *c, const char *protocol) {
   tf_mutex_lock(&c->lock);
   snprintf(c->download_protocol, sizeof c->download_protocol, "%s", protocol ? protocol : "");
@@ -396,20 +410,24 @@ void tf__client_gate_retry(TfClient *c) {
  * call carries the client's flag, as before. */
 static _Thread_local volatile int *t_cancel;
 void tf__client_thread_cancel(volatile int *flag) { t_cancel = flag; }
+volatile int *tf__client_thread_cancel_get(void) { return t_cancel; }
+/* a call that its own cancel ended (the Client's, or this thread's: the update's stop): no answer of the network */
+static int call_cancelled(const TfClient *c) { return c->cancel || (t_cancel && *t_cancel); }
 /* SDK 4.0, the lease route: its stops count only when the Core verifies their signature (tf_lease.c), so the
  * answer's reason is not taken here */
 static _Thread_local int t_no_gate;
 /* 18.4.7.1: a model open past its lease's exp waits at most 10 s for the lease attempt (tf_lease.c): until then each
  * request of this thread gets at most the time left, and none starts after it (no answer) */
 static _Thread_local double t_deadline;
+static _Thread_local int t_token; /* this thread holds the token's lock (a token renewal's own request) */
 void tf__client_deadline(double at) { t_deadline = at; }
 
 static int call_locked(TfClient *c, const Call *k, TfHttpResponse *r);
 static const char *route_stage(const char *path);
 /* The client's lock, taken for a call's whole request. Under a model open's deadline (t_deadline, 18.4.7.1) it is waited
  * for no longer than the deadline: another thread's request in flight (the background lease refresh, a config refresh)
- * holds it for up to its own 30 s, and until 11-18 an open past exp behind such a request waited for it, 32 s on staging
- * (Stage B) where the contract says 10. Past the deadline the call fails as a request that never started (no answer). */
+ * holds it for up to its own 30 s, and without this bound an open past exp behind such a request would wait for it, 32 s
+ * where the contract says 10. Past the deadline the call fails as a request that never started (no answer). */
 static int call_lock(TfClient *c, const Call *k) {
   if (t_deadline <= 0) {
     tf_mutex_lock(&c->lock);
@@ -430,9 +448,18 @@ static int call_lock(TfClient *c, const Call *k) {
 static int call(TfClient *c, const Call *k, TfHttpResponse *r) {
   const int lrc = call_lock(c, k);
   if (lrc) return lrc;
+  const unsigned seq0 = tf__http_answer(NULL, NULL);
   const int rc = call_locked(c, k, r);
-  const int purge = c->purge_try;
-  c->purge_try = 0;
+  /* 4.1.0 (44.6 item 1): the network as the last request found it (an update asks no lease while none answers) */
+  /* 3: a deadline that ran out says nothing of the network (only a connection that failed does) */
+  int st = 0;
+  const int by_deadline = t_deadline > 0 && tf__now_s() >= t_deadline - 0.05;
+  if (!by_deadline && !(rc && call_cancelled(c)) && tf__http_answer(&st, NULL) != seq0)
+    __atomic_store_n(&c->net_down, st > 0 ? 0 : rc == TF__ERR_NETWORK ? now_unix() : 0, __ATOMIC_SEQ_CST);
+  /* never under the token's lock: the removal takes the Api's lock, which an app call holds while it waits for the token;
+   * the purge stays recorded and the call that holds the token's lock runs it once that lock is let go */
+  const int purge = c->purge_try && !t_token;
+  if (purge) c->purge_try = 0;
   tf_mutex_unlock(&c->lock);
   /* SPEC 15.3: the answer refused the key or the app: the models go in this call, before it returns */
   if (purge) tf__client_purge_models(c);
@@ -467,7 +494,22 @@ static int call_locked(TfClient *c, const Call *k, TfHttpResponse *r) {
     return 0;
   }
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (k->auth && ensure_token(c)) return tf__error_code();
+    if (k->auth) {
+      /* the token is renewed with no Client lock held: its request may hang (the token's last hour on a bad network), and
+       * nothing of the Client waits for it. call() took the lock once; it is given back and taken again after */
+      tf_mutex_unlock(&c->lock);
+      const int trc = ensure_token(c);
+      if (tf__token_test_hook) tf__token_test_hook();
+      tf_mutex_lock(&c->lock);
+      if (trc) return tf__error_code() ? tf__error_code() : trc;
+      /* the Client's lock is held from here to the request's copy of the token: a stop or a forgotten token meanwhile is
+       * seen, and no request goes out with an empty token (renewed once more, else not now) */
+      if (c->stopped) return tf__fail(TF__ERR_NOT_AVAILABLE, "network calls are stopped for this launch");
+      if (!c->token[0]) {
+        if (attempt == 0) continue;
+        return tf__fail(TF__ERR_NOT_NOW, "no token to send");
+      }
+    }
     char auth[1200];
     const char *hdr[6];
     int nh = 0;
@@ -508,17 +550,17 @@ static int call_locked(TfClient *c, const Call *k, TfHttpResponse *r) {
     er.user = k->user;
     er.not_modified_ok = k->not_modified_ok;
     er.deadline = t_deadline;
-    /* The request itself runs without the client's lock (everything it reads is copied above): until 11-18 a request
-     * in flight held it for up to its 30 s, and every other thread that reads the client (a config flag, the counters,
-     * another call, a model open past exp under its 10 s) waited for the network with it (Stage B, staging: an open
-     * past exp behind the background refresh's hanging request took 32 s). Calls of several threads may now overlap;
-     * each still sees and changes the client's state under the lock. */
+    /* The request itself runs without the client's lock (everything it reads is copied above): a request in flight
+     * that held it for up to its 30 s would make every other thread that reads the client (a config flag, the counters,
+     * another call, a model open past exp under its 10 s) wait for the network with it (an open past exp behind the
+     * background refresh's hanging request would take 32 s). Calls of several threads may overlap; each still sees and
+     * changes the client's state under the lock. */
     tf_mutex_unlock(&c->lock);
     const int hrc = tf__ep_http(ep, &er, &q, r, NULL);
     tf_mutex_lock(&c->lock);
     if (hrc) {
       const int rc = tf__error_code() ? tf__error_code() : TF__ERR_NETWORK;
-      if (stage) {
+      if (stage && !call_cancelled(c)) { /* a cancel is no failure of the route (and no report) */
         tf__cause_transport(stage, r->status);
         route_failed(stage, attempt);
       }
@@ -562,6 +604,13 @@ static int call_locked(TfClient *c, const Call *k, TfHttpResponse *r) {
   return 0;
 }
 
+void (*tf__token_test_hook)(void);
+void tf__client_test_drop_token(TfClient *c) {
+  tf_mutex_lock(&c->lock);
+  c->token[0] = 0;
+  c->token_exp = 0;
+  tf_mutex_unlock(&c->lock);
+}
 int tf__client_model_token(TfClient *c, int renew, char *out, size_t n) {
   tf_mutex_lock(&c->lock);
   if (renew) {
@@ -569,9 +618,17 @@ int tf__client_model_token(TfClient *c, int renew, char *out, size_t n) {
     c->token_exp = 0;
   }
   int rc = c->stopped ? tf__fail(TF__ERR_NOT_AVAILABLE, "network calls are stopped for this launch")
-           : !c->key ? tf__fail(TF__ERR_NOT_AVAILABLE, "no developer key") : ensure_token(c);
-  if (!rc) snprintf(out, n, "%s", c->token);
+           : !c->key ? tf__fail(TF__ERR_NOT_AVAILABLE, "no developer key") : 0;
   tf_mutex_unlock(&c->lock);
+  if (!rc) rc = ensure_token(c); /* with no Client lock held */
+  tf_mutex_lock(&c->lock);
+  if (!rc && c->stopped) rc = tf__fail(TF__ERR_NOT_AVAILABLE, "network calls are stopped for this launch");
+  else if (!rc && !c->token[0]) rc = tf__fail(TF__ERR_NOT_NOW, "no token");
+  if (!rc) snprintf(out, n, "%s", c->token);
+  const int purge = c->purge_try; /* a refusal of the renewal: the removal, with no lock held */
+  c->purge_try = 0;
+  tf_mutex_unlock(&c->lock);
+  if (purge) tf__client_purge_models(c);
   return rc;
 }
 
@@ -711,8 +768,11 @@ TfClient *tf__client_open(const TfClientConfig *opt) {
   }
   TfClient *c = (TfClient *)calloc(1, sizeof *c);
   if (!c) return NULL;
+  c->created_at = tf__now_s();
   tf_mutex_init(&c->lock);
+  tf_mutex_init(&c->tklock);
   tf_mutex_init(&c->tlock);
+  tf_mutex_init(&c->rlock);
   tf_mutex_init(&c->send_lock);
   tf_mutex_init(&c->tm);
   tf_cond_init(&c->tcv);
@@ -728,6 +788,7 @@ TfClient *tf__client_open(const TfClientConfig *opt) {
   c->api = dupstr(o.api_url ? o.api_url : "https://api.quranlab.ai");
   c->cdn = dupstr(o.cdn_url ? o.cdn_url : "https://cdn.quranlab.ai/models");
   c->ep = tf__ep_new(o.api_url, o.cdn_url);
+  tf__ep_set_api_client(c->ep, c); /* 4.0.5 (API_40.md 37): its api requests are counted for this Client */
   c->ep_gen = (unsigned)-1;
   /* 27.1: read once; a value the app does not know (app_version's placeholder "0", no build) is left out */
   tf__clean27(o.app_version, c->q_version);
@@ -773,6 +834,11 @@ TfClient *tf__client_open(const TfClientConfig *opt) {
   const int first_process = cj && !tf_file_exists(cj);
   free(cj);
   load_state(c);
+  c->launch_new = c->new_install; /* 37.5: read before register clears it */
+  /* 4.0.5 (plan A2): the API's connection opens now, beside the rest of the start, so the launch's first call (the config,
+   * the registration, the token) finds it ready; to the host the config in force puts first. Not without a key, nor for
+   * an install a refusal stopped */
+  if (c->key && !c->gate[0]) tf__ep_preconnect(tf__client_endpoints(c));
   save_state(c);
   tf__rep_attach(c, first_process); /* the error reports of this process are this Client's */
   /* SPEC 15.3: a start that finds a remembered refusal, or a removal an earlier run owes,
@@ -822,11 +888,19 @@ void tf__client_cancel_calls(TfClient *c, int on) {
 void tf__client_close(TfClient *c) {
   if (!c) return;
   timer_stop(c);
+  /* 4.1.0: a take's ayah search that still waits for the app's report runs now (a killed process leaves it to the next
+   * start's recovery) */
+  if (!tf__client_test_kill) tf__recited_settle(c, 0);
   c->cancel = 0; /* the last send point below is a request of its own */
   /* closing the client is a send point (what is not sent stays on disk for the next launch) */
   if (!tf__learner_test_kill) tf__client_session_close(c); /* 17.8: the Client's end closes the analytics session */
-  if (c->key && tf__client_telemetry_on(c)) telemetry_send_point(c);
-  else if (c->key) tf__rep_send(c); /* the error reports' send point all the same (24.6) */
+  if (tf__client_test_kill) {
+    /* tests: the process ended here, with no send point */
+  } else if (c->key && tf__client_telemetry_on(c)) {
+    telemetry_send_point(c);
+  } else if (c->key) {
+    tf__rep_send(c); /* the error reports' send point all the same (24.6) */
+  }
   tf__rep_detach(c);
   tf__pm_client_gone(c); /* the Core stays while a Model of it is open */
   tf__share_free(c);
@@ -848,6 +922,8 @@ void tf__client_close(TfClient *c) {
   tf_mutex_destroy(&c->hlock);
   tf_mutex_destroy(&c->send_lock);
   tf_mutex_destroy(&c->tlock);
+  tf_mutex_destroy(&c->rlock);
+  tf_mutex_destroy(&c->tklock);
   tf_mutex_destroy(&c->lock);
   free(c);
 }
@@ -862,8 +938,34 @@ static int token_taken(void *user, const TfHttpResponse *r) {
   tf_json_free(j);
   return ok;
 }
+/* Called with no Client lock held: the renewal's request runs without it. One renewal at a time (tklock); the token is
+ * read and written under the Client's lock */
 static int ensure_token(TfClient *c) {
-  if (c->token[0] && c->token_exp - now_unix() > 3600) return 0;
+  tf_mutex_lock(&c->lock);
+  int fresh = c->token[0] && c->token_exp - now_unix() > 3600;
+  tf_mutex_unlock(&c->lock);
+  if (fresh) return 0;
+  /* the token's lock as call_lock takes the Client's: under an open's deadline, waited for no longer than it */
+  if (t_deadline <= 0) {
+    tf_mutex_lock(&c->tklock);
+  } else {
+    while (!tf_mutex_trylock(&c->tklock)) {
+      if (tf__now_s() >= t_deadline) {
+        tf__http_answer_none();
+        const int rc = tf__fail(TF__ERR_NETWORK, "no answer within the time a model open waits for a lease");
+        tf__cause("attest", "timeout", 0, NULL, NULL);
+        return rc;
+      }
+      tf__sleep_ms(20);
+    }
+  }
+  tf_mutex_lock(&c->lock);
+  fresh = c->token[0] && c->token_exp - now_unix() > 3600; /* another thread's renewal meanwhile */
+  tf_mutex_unlock(&c->lock);
+  if (fresh) {
+    tf_mutex_unlock(&c->tklock);
+    return 0;
+  }
   TfBuf b;
   tf_buf_init(&b);
   tf_buf_puts(&b, "{\"platform\":");
@@ -873,13 +975,21 @@ static int ensure_token(TfClient *c) {
   tf_buf_puts(&b, "}");
   Call k = {"POST", "/v1/attest", b.p, 0, NULL, token_taken, NULL, 0};
   TfHttpResponse r;
+  t_token = 1;
   int rc = call(c, &k, &r);
+  t_token = 0;
   tf_buf_free(&b);
-  if (rc) return rc;
+  if (rc) {
+    tf_mutex_unlock(&c->tklock);
+    return rc;
+  }
   if (r.status != 200) {
+    tf_mutex_lock(&c->lock);
     note_refusal(c, &r);
+    tf_mutex_unlock(&c->lock);
     rc = tf__fail(TF__ERR_HTTP, "token: HTTP %d %s", r.status, r.body ? r.body : "");
     tf_http_response_free(&r);
+    tf_mutex_unlock(&c->tklock);
     return rc;
   }
   TfJson *j = tf_json_parse(r.body, r.body_n, NULL);
@@ -890,12 +1000,15 @@ static int ensure_token(TfClient *c) {
     tf__cause_silent();
     rc = tf__fail(TF__ERR_HTTP, "token: no token in the answer");
   } else {
+    tf_mutex_lock(&c->lock);
     snprintf(c->token, sizeof c->token, "%s", t);
     c->token_exp = now_unix() + (e && e->type == TJ_NUM ? (long long)e->num : 3600);
     save_state(c);
+    tf_mutex_unlock(&c->lock);
   }
   tf_json_free(j);
   tf_http_response_free(&r);
+  tf_mutex_unlock(&c->tklock);
   return rc;
 }
 
@@ -1087,6 +1200,14 @@ static int version_newer(const char *a, const char *b) {
   }
   return 0;
 }
+/* 4.0.5 (38.9): the live server takes the continuity fields of a downloads entry from SDK 4.0.5 bodies only (it answers 400
+ * "from SDK 4.0.5" to an earlier sdk_version, which would drop the whole delta), so they go out once this SDK says 4.0.5
+ * or later: the release's version bump turns them on (tests: tf__sdk_version_test) */
+extern const char *tf__sdk_version_test;
+static int continuity_sdk(void) {
+  const char *v = tf__sdk_version_test ? tf__sdk_version_test : TF_SDK_VERSION;
+  return !version_newer("4.0.5", v);
+}
 /* The verified config's optional "sdk_latest": {"version","severity","url"} for the app's platform. A newer version
  * than this SDK's is logged once per client, at warning level, in debug builds only; a missing or malformed field
  * (not an object, a version that is not dotted numbers, severity not a short lower-case word, url not https) is
@@ -1117,6 +1238,16 @@ const char *tf__client_config_json(TfClient *c) {
   if (!c || !c->config) return NULL;
   if (c->config_exp <= now_unix()) return NULL;
   return c->config;
+}
+/* 4.1.0: the reference pack the verified config in force names: 1 and *out; 0 when it names none (or
+ * names one not well formed); -1 when no config is in force */
+int tf__client_reference_pack(TfClient *c, TfRefPack *out) {
+  memset(out, 0, sizeof *out);
+  if (!c) return -1;
+  tf_mutex_lock(&c->lock);
+  const int rc = c->config && c->config_exp > now_unix() ? tf__reference_config_pack(c->config, out) : -1;
+  tf_mutex_unlock(&c->lock);
+  return rc;
 }
 
 /* SPEC 2a: when the server cannot give the pinned version to this SDK it answers its normal choice plus
@@ -1187,7 +1318,32 @@ int tf__client_flag_int(const TfClient *c, const char *name, int lo, int hi, int
   tf_json_free(j);
   return v;
 }
-/* flags.upload_trust[platform]: "off", "capped" or "attested"; "" when the config has no entry (desktop then uploads at the capped tier) */
+/* 4.0.5 (SPLIT_40.md 35.2): flags.download_split, read at the start of each download from the config in force, and the
+ * day's draw of whether this download is in its share */
+void tf__client_split_switch(TfClient *c, TfSplitSwitch *out, int *in_share) {
+  memset(out, 0, sizeof *out);
+  if (in_share) *in_share = 0;
+  if (!c) return;
+  tf_mutex_lock(&c->lock);
+  TfJson *j = c->config && c->config_exp > now_unix() ? tf_json_parse(c->config, strlen(c->config), NULL) : NULL;
+  tf_mutex_unlock(&c->lock);
+  tf__split_switch_parse(tf_json_get(tf_json_get(j, "flags"), "download_split"), out);
+  tf_json_free(j);
+  if (!in_share || out->share <= 0) return;
+  uint8_t seed[16];
+  char *p = spath(c, "split_seed"), *text = NULL;
+  size_t n = 0;
+  int have = p && !tf_read_file(p, &text, &n) && n == 16;
+  if (have) memcpy(seed, text, 16);
+  free(text);
+  if (!have && p && !tf_random_bytes(seed, sizeof seed)) have = !tf_write_file(p, seed, sizeof seed); /* never sent */
+  free(p);
+  char day[11];
+  day_utc(day, 0);
+  *in_share = have && tf__split_in_share(out->share, seed, day);
+}
+/* flags.upload_trust[platform]: "off", "capped" or "attested"; "" when the config has no entry (desktop then uploads
+ * at the capped tier) */
 void tf__client_upload_trust(const TfClient *c, char *out, size_t n) {
   snprintf(out, n, "%s", "");
   tf_mutex_lock((TfMutex *)&c->lock);
@@ -1238,6 +1394,18 @@ typedef struct {
   char name[25];
   long long checks, flags;
 } Rule;
+/* 4.0.5 (API_40.md 37.4): one (host, route) of the day's API requests since the last delta (Day.api) */
+typedef struct {
+  char host[TF_EP_HOST];
+  int route, day_first;
+  long long requests, fail[TF_CLS_N], total[9], new_conn, reused, connect[9], proto[3];
+  struct {
+    char to[TF_EP_HOST];
+    int why;
+    long long n;
+  } mv[TF_API_MOVES];
+  int n_mv;
+} ApiEntry;
 #define MAX_TAKE_IDS 32 /* the recited take ids a day keeps (local only: a take is counted once, 17.6) */
 typedef struct {
   Cohort co[16];
@@ -1262,6 +1430,8 @@ typedef struct {
     char revision[32], build[41];
     long long bytes, success, failed, resumed;
     long long fr[6]; /* 24.8 failure_reasons, kFailure's order */
+    /* 4.0.5 (38.8): resumed_kb, resume_ms (9 counts), continued (start, call, system), restarted (38.6's reasons) */
+    long long resumed_kb, resume_ms[9], cont[3], restarted[5];
   } dl[MAX_DOWNLOADS];
   int n_dl;
   /* 4.0.2 (STEERING_40.md 34.6): per models host, the day's model requests, kept from the first start; sent only
@@ -1269,12 +1439,52 @@ typedef struct {
   struct {
     char host[TF_EP_HOST];
     long long files, bytes, requests, unreachable, hedged, slow_switches, ttfb[9], kbps[10];
+    /* 4.0.5 (SPLIT_40.md 35.9): probes, would_probe, gain's 6 counts, the bytes wasted (sent as kB), arms (count ended,
+     * count failed, acted ended, acted failed); on disk always, in a delta while tf__telemetry_split is set */
+    long long probes, would_probe, gain[6], wasted_b, arms[4];
+    /* 4.0.5 (34.9.1): fail by class, proto (h1, h2, h3); day_first is set only as a delta is sealed (34.9.4) */
+    long long fail[TF_CLS_N], proto[3];
+    int day_first;
+    /* 34.9.7: the requests that left this host, by (to, why), and the files' and downloads' outcomes */
+    struct {
+      char to[TF_EP_HOST];
+      int why;
+      long long n;
+    } mv[8];
+    int n_mv;
+    long long out[6], out_failed[TF_CLS_N]; /* moved, (failed: out_failed), cancelled, paused, ready, not_ready */
   } hs[TF_HOSTS_MAX];
   int n_hs;
+  char hs_rid[33]; /* 34.9.2: the report id of a hosts-only seal in progress (the pending file's intent, for a restart) */
+  /* ---- 4.0.5 (API_40.md 37.4, 37.5): the API requests per (host, route) since the last delta, and the first asks' times
+   * to a ready model; on disk always, in a delta while tf__telemetry_api / tf__telemetry_ready are set. day_first only in
+   * a delta (set when it is sealed) */
+  ApiEntry api[TF_API_MAX];
+  int n_api;
+  long long ready_first[9], ready_later[9], ready_not;
+  int has_ready, ready_day_first;
+  /* 4.1.0 (ANALYTICS_40.md 22.7): the measured takes that held each ayah, by the ayah's place in the mushaf (0 to 6,235),
+   * counted with ayahs in the same write. 25 kB: callers that hold more than one Day keep them on the heap */
+  uint32_t ay[TF_AYAHS];
 } Day;
-static int day_empty(const Day *d) {
+/* 22.7: an ayah's place in the mushaf (0 to 6,235: Hafs, the table reportRecited checks), -1 for none */
+static int ayah_at(int surah, int ayah) {
+  if (surah < 1 || surah > 114 || ayah < 1 || ayah > tf__ayah_count(surah)) return -1;
+  int at = ayah - 1;
+  for (int k = 1; k < surah; ++k) at += tf__ayah_count(k);
+  return at;
+}
+static void ayah_of(int at, int *surah, int *ayah) {
+  int k = 1;
+  while (k < 114 && at >= tf__ayah_count(k)) at -= tf__ayah_count(k++);
+  *surah = k;
+  *ayah = at + 1;
+}
+/* what a delta of the day would carry: 0 when nothing (with_api 0: leaving out the api entries) */
+static long long day_content(const Day *d, int with_api) {
   long long any = d->n + d->launches + d->ayahs + d->words + d->share_asked + d->share_yes + d->share_no + d->n_rules + d->n_dl + d->app_ayahs + d->j_ayahs +
-                  d->j_unpaired + d->repeat_ayahs + d->lease_ok + (tf__telemetry_hosts ? d->n_hs : 0);
+                  d->j_unpaired + d->repeat_ayahs + d->lease_ok + (tf__telemetry_hosts ? d->n_hs : 0) + (with_api && tf__telemetry_api ? d->n_api : 0) +
+                  (tf__telemetry_ready ? d->has_ready : 0);
   for (int s = 1; s <= 114; ++s) any += d->surah_ayahs[s] + d->app_surah_ayahs[s];
   for (int i = 0; i < 6; ++i) any += d->rt[i];
   for (int i = 0; i < 31; ++i) any += d->juz[i];
@@ -1282,9 +1492,36 @@ static int day_empty(const Day *d) {
   for (int i = 0; i < 8; ++i) any += d->take_n[i];
   for (int i = 0; i < 7; ++i) any += d->session_n[i];
   for (int i = 0; i < 6; ++i) any += d->lease_failed[i];
-  return any == 0;
+  for (int i = 0; i < TF_AYAHS && !any; ++i) any += d->ay[i];
+  return any;
+}
+static int day_empty(const Day *d) { return day_content(d, 1) == 0; }
+/* 4.0.5 (API_40.md 37.4): an idle delta, whose only content would be api entries of the events route, none of them with a
+ * failure. It is not sealed at a send point: its counts wait for a delta with anything else (a count of PLATFORM_CLIENT 6,
+ * hosts, ready, api of another route), or for a failure, which sends them at the next send point; at 00:00 UTC they are
+ * dropped, never sent alone. Without it every delta carried the send before it, and an idle Client posted forever. */
+static int day_idle(const Day *d) {
+  int events = -1;
+  for (int r = 0; r < TF_API_ROUTES; ++r)
+    if (!strcmp(tf__api_routes[r], "events")) events = r;
+  if (!tf__telemetry_api || d->n_api <= 0 || day_content(d, 0)) return 0;
+  for (int i = 0; i < d->n_api; ++i) {
+    if (d->api[i].route != events) return 0;
+    for (int k = 0; k < TF_CLS_N; ++k)
+      if (d->api[i].fail[k]) return 0;
+  }
+  return 1;
 }
 static const char *const kRt[6] = {"measured", "context", "none", "app", "recovered", "dropped"};
+/* 4.0.5 (38.8) */
+static const char *const kContinued[3] = {"start", "call", "system"};
+static const char *const kRestarted[5] = {"validator", "too_long", "hash", "map", "other"};
+static const double kResumeMsV[8] = {250, 500, 1000, 2000, 5000, 10000, 30000, 60000};
+/* 4.0.5 (34.9.1, 34.9.7): the HTTP versions, a move's whys (the classes, then slow and hedge), the outcomes */
+static const char *const kProto[3] = {"h1", "h2", "h3"};
+static const char *const kMoveWhy[TF_CLS_N + 2] = {"offline", "dns", "connect", "tls", "timeout", "no_answer", "http_3xx", "http_403", "http_404",
+                                                   "http_429", "http_4xx", "http_503", "http_5xx", "cut", "bad_body", "slow", "hedge"};
+static const char *const kOutcome[6] = {"moved", "failed", "cancelled", "paused", "ready", "not_ready"};
 /* 17.8's histograms and causes, 17.9's keys and tenure buckets (the Apple SDK's RecitedDay, the same names) */
 static const char *const kTakeS[8] = {"le_5", "le_15", "le_30", "le_60", "le_120", "le_300", "le_600", "gt_600"};
 static const double kTakeSV[7] = {5, 15, 30, 60, 120, 300, 600};
@@ -1307,6 +1544,7 @@ typedef struct {
   char trend_v[16];
 } Facts;
 static _Thread_local const Facts *t_facts; /* day_body's, while finish_seal writes a delta */
+static _Thread_local int t_ayah_keep = TF_AYAH_KEYS; /* 22.7.3: ayah_counts keys a delta keeps (finish_seal lowers it) */
 
 static int bucket(double v, const double *lim, int n) {
   for (int i = 0; i < n; ++i)
@@ -1354,6 +1592,7 @@ static Rule *day_rule(Day *d, const char *name, int add) {
   return r;
 }
 
+static void api_day_first(TfClient *c, const char *day, Day *d); /* 4.0.5 (37.3 item 7) */
 static void day_load_file(const TfClient *c, const char *name, Day *d) {
   memset(d, 0, sizeof *d);
   char *p = spath(c, name), *text = NULL;
@@ -1412,6 +1651,11 @@ static void day_load_file(const TfClient *c, const char *name, Day *d) {
     d->dl[d->n_dl].failed = num(x, "failed");
     d->dl[d->n_dl].resumed = num(x, "resumed");
     read_arr(tf_json_get(x, "failure_reasons"), kFailure, 6, d->dl[d->n_dl].fr);
+    d->dl[d->n_dl].resumed_kb = num(x, "resumed_kb");
+    const TfJson *rm = tf_json_get(x, "resume_ms");
+    for (int k = 0; rm && rm->type == TJ_ARR && k < 9 && k < rm->n; ++k) d->dl[d->n_dl].resume_ms[k] = (long long)rm->kids[k].num;
+    read_arr(tf_json_get(x, "continued"), kContinued, 3, d->dl[d->n_dl].cont);
+    read_arr(tf_json_get(x, "restarted"), kRestarted, 5, d->dl[d->n_dl].restarted);
     d->n_dl++;
   }
   /* 34.6: the per-host counts kept on disk (any entry that is not one is left out) */
@@ -1428,12 +1672,86 @@ static void day_load_file(const TfClient *c, const char *name, Day *d) {
     d->hs[d->n_hs].unreachable = num(x, "unreachable");
     d->hs[d->n_hs].hedged = num(x, "hedged");
     d->hs[d->n_hs].slow_switches = num(x, "slow_switches");
+    d->hs[d->n_hs].probes = num(x, "probes");
+    d->hs[d->n_hs].would_probe = num(x, "would_probe");
+    d->hs[d->n_hs].wasted_b = num(x, "wasted_b");
+    const TfJson *gn = tf_json_get(x, "gain"), *ar = tf_json_get(x, "arms");
+    for (int k = 0; gn && gn->type == TJ_ARR && k < 6 && k < gn->n; ++k)
+      d->hs[d->n_hs].gain[k] = gn->kids[k].type == TJ_NUM && gn->kids[k].num > 0 ? (long long)gn->kids[k].num : 0;
+    for (int a = 0; a < 2; ++a) {
+      const TfJson *pair = tf_json_get(ar, a ? "acted" : "count");
+      for (int k = 0; pair && pair->type == TJ_ARR && k < 2 && k < pair->n; ++k)
+        d->hs[d->n_hs].arms[a * 2 + k] = pair->kids[k].type == TJ_NUM && pair->kids[k].num > 0 ? (long long)pair->kids[k].num : 0;
+    }
+    /* 4.0.5 (34.9.1, 34.9.7) */
+    read_arr(tf_json_get(x, "fail"), tf__cls_names, TF_CLS_N, d->hs[d->n_hs].fail);
+    read_arr(tf_json_get(x, "proto"), kProto, 3, d->hs[d->n_hs].proto);
+    const TfJson *oc = tf_json_get(x, "outcome");
+    read_arr(oc, kOutcome, 6, d->hs[d->n_hs].out);
+    read_arr(tf_json_get(oc, "failed"), tf__cls_names, TF_CLS_N, d->hs[d->n_hs].out_failed);
+    const TfJson *mv = tf_json_get(x, "moves");
+    for (int k = 0; mv && mv->type == TJ_ARR && k < mv->n && d->hs[d->n_hs].n_mv < 8; ++k) {
+      const char *to = tf_json_str(tf_json_get(&mv->kids[k], "to")), *why = tf_json_str(tf_json_get(&mv->kids[k], "why"));
+      const long long n = num(&mv->kids[k], "n");
+      int w = -1;
+      for (int q = 0; why && q < TF_CLS_N + 2; ++q)
+        if (!strcmp(why, kMoveWhy[q])) w = q;
+      if (!to || strlen(to) >= TF_EP_HOST || !tf__ep_host_allowed(to, strlen(to)) || w < 0 || n < 1) continue;
+      const int m = d->hs[d->n_hs].n_mv++;
+      snprintf(d->hs[d->n_hs].mv[m].to, TF_EP_HOST, "%s", to);
+      d->hs[d->n_hs].mv[m].why = w;
+      d->hs[d->n_hs].mv[m].n = n;
+    }
     const TfJson *tb = tf_json_get(x, "ttfb_ms"), *kb = tf_json_get(x, "kbps");
     for (int k = 0; tb && tb->type == TJ_ARR && k < 9 && k < tb->n; ++k)
       d->hs[d->n_hs].ttfb[k] = tb->kids[k].type == TJ_NUM && tb->kids[k].num > 0 ? (long long)tb->kids[k].num : 0;
     for (int k = 0; kb && kb->type == TJ_ARR && k < 10 && k < kb->n; ++k)
       d->hs[d->n_hs].kbps[k] = kb->kids[k].type == TJ_NUM && kb->kids[k].num > 0 ? (long long)kb->kids[k].num : 0;
     d->n_hs++;
+  }
+  copy_str(d->hs_rid, sizeof d->hs_rid, j, "hosts_rid");
+  /* 4.0.5 (37.4, 37.5): the API counts and the ready times kept on disk (an entry that is not one is left out) */
+  const TfJson *ap = tf_json_get(j, "api");
+  for (int i = 0; ap && ap->type == TJ_ARR && i < ap->n && d->n_api < TF_API_MAX; ++i) {
+    const TfJson *x = &ap->kids[i];
+    const char *h = tf_json_str(tf_json_get(x, "host")), *rt = tf_json_str(tf_json_get(x, "route"));
+    int route = -1;
+    for (int k = 0; rt && k < TF_API_ROUTES; ++k)
+      if (!strcmp(rt, tf__api_routes[k])) route = k;
+    if (!h || strlen(h) >= TF_EP_HOST || !tf__ep_host_allowed(h, strlen(h)) || route < 0) continue;
+    ApiEntry *e = &d->api[d->n_api++];
+    memset(e, 0, sizeof *e);
+    snprintf(e->host, sizeof e->host, "%s", h);
+    e->route = route;
+    e->requests = num(x, "requests");
+    e->new_conn = num(x, "new_conn");
+    e->reused = num(x, "reused");
+    const TfJson *fl = tf_json_get(x, "fail"), *pr = tf_json_get(x, "proto"), *tb = tf_json_get(x, "total_ms"), *cb = tf_json_get(x, "connect_ms");
+    for (int k = 0; k < TF_CLS_N; ++k) e->fail[k] = num(fl, tf__cls_names[k]);
+    static const char *const pk[3] = {"h1", "h2", "h3"};
+    for (int k = 0; k < 3; ++k) e->proto[k] = num(pr, pk[k]);
+    for (int k = 0; tb && tb->type == TJ_ARR && k < 9 && k < tb->n; ++k) e->total[k] = tb->kids[k].type == TJ_NUM && tb->kids[k].num > 0 ? (long long)tb->kids[k].num : 0;
+    for (int k = 0; cb && cb->type == TJ_ARR && k < 9 && k < cb->n; ++k)
+      e->connect[k] = cb->kids[k].type == TJ_NUM && cb->kids[k].num > 0 ? (long long)cb->kids[k].num : 0;
+    const TfJson *mv = tf_json_get(x, "moves");
+    for (int k = 0; mv && mv->type == TJ_ARR && k < mv->n && e->n_mv < TF_API_MOVES; ++k) {
+      const char *to = tf_json_str(tf_json_get(&mv->kids[k], "to")), *why = tf_json_str(tf_json_get(&mv->kids[k], "why"));
+      int w = -1;
+      for (int q = 0; why && q < TF_CLS_N; ++q)
+        if (!strcmp(why, tf__cls_names[q])) w = q;
+      if (!to || strlen(to) >= TF_EP_HOST || w < 0) continue;
+      snprintf(e->mv[e->n_mv].to, TF_EP_HOST, "%s", to);
+      e->mv[e->n_mv].why = w;
+      e->mv[e->n_mv++].n = num(&mv->kids[k], "n");
+    }
+  }
+  const TfJson *ry = tf_json_get(j, "ready");
+  if (ry && ry->type == TJ_OBJ) {
+    d->has_ready = 1;
+    const TfJson *rf = tf_json_get(ry, "first"), *rl = tf_json_get(ry, "later");
+    for (int k = 0; rf && rf->type == TJ_ARR && k < 9 && k < rf->n; ++k) d->ready_first[k] = rf->kids[k].type == TJ_NUM ? (long long)rf->kids[k].num : 0;
+    for (int k = 0; rl && rl->type == TJ_ARR && k < 9 && k < rl->n; ++k) d->ready_later[k] = rl->kids[k].type == TJ_NUM ? (long long)rl->kids[k].num : 0;
+    d->ready_not = num(ry, "not_ready");
   }
   d->share_yes = num(j, "share_yes");
   d->share_no = num(j, "share_no");
@@ -1482,6 +1800,13 @@ static void day_load_file(const TfClient *c, const char *name, Day *d) {
   const TfJson *ti = tf_json_get(j, "take_ids");
   for (int i = 0; ti && ti->type == TJ_ARR && i < ti->n && d->n_ids < MAX_TAKE_IDS; ++i)
     if (tf_json_str(&ti->kids[i])) d->ids[d->n_ids++] = strtoull(ti->kids[i].str, NULL, 16);
+  /* 22.7: "<surah>:<ayah>" -> count; a key that is no Hafs ayah is left out */
+  const TfJson *ac = tf_json_get(j, "ayah_counts");
+  for (int i = 0; ac && ac->type == TJ_OBJ && i < ac->n; ++i) {
+    int su = 0, ay = 0;
+    const int at = ac->kids[i].key && sscanf(ac->kids[i].key, "%d:%d", &su, &ay) == 2 ? ayah_at(su, ay) : -1;
+    if (at >= 0 && ac->kids[i].type == TJ_NUM && ac->kids[i].num > 0) d->ay[at] = ac->kids[i].num > 4e9 ? 4000000000u : (uint32_t)ac->kids[i].num;
+  }
   const TfJson *rc = tf_json_get(j, "rule_checks"), *rf = tf_json_get(j, "rule_flags");
   for (int i = 0; rc && rc->type == TJ_OBJ && i < rc->n; ++i) {
     Rule *r = rc->kids[i].type == TJ_NUM ? day_rule(d, rc->kids[i].key, 1) : NULL;
@@ -1507,6 +1832,54 @@ static void write_ms_as_s(TfBuf *b, const char *key, long long ms) {
   tf_buf_printf(b, ",\"%s\":", key);
   tf_buf_num(b, (double)ms / 1000.0);
 }
+/* 22.7 (4.1.0): ayah_counts, "<surah>:<ayah>" in mushaf order. On disk every count. In a delta (22.7.3) at most `keep`
+ * keys: the largest counts, of equal counts the earlier ayah; ayah_counts_dropped says how many ayahs were left out (keys,
+ * not their counts), each count at most 10,000,000. Never listed in reported. */
+typedef struct {
+  uint32_t n;
+  int at;
+} AyahCount;
+static int cmp_ayah_count(const void *a, const void *b) {
+  const AyahCount *x = (const AyahCount *)a, *y = (const AyahCount *)b;
+  if (x->n != y->n) return x->n > y->n ? -1 : 1;
+  return x->at - y->at;
+}
+static void write_ayah_counts(TfBuf *b, const Day *d, int disk, int keep) {
+  int nz = 0;
+  for (int i = 0; i < TF_AYAHS; ++i) nz += d->ay[i] > 0;
+  if (!nz) return;
+  uint8_t *kept = NULL;
+  int dropped = 0;
+  if (!disk && nz > keep) {
+    AyahCount *v = (AyahCount *)malloc(sizeof(AyahCount) * (size_t)nz);
+    kept = (uint8_t *)calloc(TF_AYAHS, 1);
+    if (!v || !kept) {
+      free(v);
+      free(kept);
+      return; /* out of memory: no ayah_counts in this delta */
+    }
+    int k = 0;
+    for (int i = 0; i < TF_AYAHS; ++i)
+      if (d->ay[i]) v[k].n = d->ay[i], v[k].at = i, ++k;
+    qsort(v, (size_t)nz, sizeof *v, cmp_ayah_count);
+    for (int i = 0; i < keep && i < nz; ++i) kept[v[i].at] = 1;
+    dropped = nz - (keep > 0 ? keep : 0);
+    free(v);
+  }
+  int first = 1;
+  for (int i = 0; i < TF_AYAHS; ++i) {
+    if (!d->ay[i] || (kept && !kept[i])) continue;
+    int su, ay;
+    ayah_of(i, &su, &ay);
+    tf_buf_printf(b, "%s\"%d:%d\":%lu", first ? ",\"ayah_counts\":{" : ",", su, ay,
+                  (unsigned long)(disk || d->ay[i] <= 10000000u ? d->ay[i] : 10000000u));
+    first = 0;
+  }
+  if (!first) tf_buf_puts(b, "}");
+  if (!first && dropped > 0) tf_buf_printf(b, ",\"ayah_counts_dropped\":%d", dropped);
+  free(kept);
+}
+
 /* the v2 body for a day (closed schema: exactly these fields; zero counts and empty objects are left out, the
  * vectors' telemetry_30.json). report_id NULL: the pending counts on disk, not a delta to send; there the 6.2
  * sums are kept in their whole units (audio_ms, speech_ms, silence_ms, compute_us) so that a day's deltas add up
@@ -1579,6 +1952,32 @@ static char *day_body(const TfClient *c, const char *day, const Day *d, const ch
     long long any_fr = 0;
     for (int k = 0; k < 6; ++k) any_fr += d->dl[i].fr[k];
     if (any_fr) write_arr(&b, "failure_reasons", kFailure, 6, d->dl[i].fr); /* 24.8, the reasons with a count */
+    /* 4.0.5 (38.8): each left out when 0; in a delta while the server takes them, on disk always */
+    if (!report_id || (tf__telemetry_continuity && continuity_sdk())) {
+      long long any_rm = 0, any_c = 0, any_r = 0;
+      for (int k = 0; k < 9; ++k) any_rm += d->dl[i].resume_ms[k];
+      for (int k = 0; k < 3; ++k) any_c += d->dl[i].cont[k];
+      for (int k = 0; k < 5; ++k) any_r += d->dl[i].restarted[k];
+      write_count(&b, "resumed_kb", d->dl[i].resumed_kb);
+      if (any_rm) {
+        tf_buf_puts(&b, ",\"resume_ms\":[");
+        for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->dl[i].resume_ms[k]);
+        tf_buf_puts(&b, "]");
+      }
+      for (int pass = 0; pass < 2; ++pass) {
+        if (!(pass ? any_r : any_c)) continue;
+        const long long *v = pass ? d->dl[i].restarted : d->dl[i].cont;
+        const char *const *names = pass ? kRestarted : kContinued;
+        int first = 1;
+        tf_buf_printf(&b, ",\"%s\":{", pass ? "restarted" : "continued");
+        for (int k = 0; k < (pass ? 5 : 3); ++k)
+          if (v[k] > 0) {
+            tf_buf_printf(&b, "%s\"%s\":%lld", first ? "" : ",", names[k], v[k]);
+            first = 0;
+          }
+        tf_buf_puts(&b, "}");
+      }
+    }
     tf_buf_puts(&b, "}");
   }
   if (d->n_dl) tf_buf_puts(&b, "]");
@@ -1594,11 +1993,126 @@ static char *day_body(const TfClient *c, const char *day, const Day *d, const ch
       for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->hs[i].ttfb[k]);
       tf_buf_puts(&b, "],\"kbps\":[");
       for (int k = 0; k < 10; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->hs[i].kbps[k]);
-      tf_buf_puts(&b, "]}");
+      tf_buf_puts(&b, "]");
+      /* 4.0.5 (35.9): the five fields of section 35, in every entry once the server takes them; kept on disk always */
+      if (!report_id || tf__telemetry_split) {
+        tf_buf_printf(&b, ",\"probes\":%lld,\"would_probe\":%lld,\"gain\":[", d->hs[i].probes, d->hs[i].would_probe);
+        for (int k = 0; k < 6; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->hs[i].gain[k]);
+        if (report_id) tf_buf_printf(&b, "],\"wasted\":%lld", d->hs[i].wasted_b / 1000);
+        else tf_buf_printf(&b, "],\"wasted_b\":%lld", d->hs[i].wasted_b);
+        tf_buf_printf(&b, ",\"arms\":{\"count\":[%lld,%lld],\"acted\":[%lld,%lld]}", d->hs[i].arms[0], d->hs[i].arms[1], d->hs[i].arms[2],
+                      d->hs[i].arms[3]);
+      }
+      /* 4.0.5 (34.9.1): in every entry of a delta (closed objects, the keys with a count); on disk when any */
+      if (!report_id || tf__telemetry_hosts49) {
+        for (int pass = 0; pass < 2; ++pass) {
+          const long long *v = pass ? d->hs[i].proto : d->hs[i].fail;
+          const int n = pass ? 3 : TF_CLS_N;
+          const char *const *names = pass ? kProto : tf__cls_names;
+          int any = 0, first = 1;
+          for (int k = 0; k < n; ++k) any |= v[k] > 0;
+          if (!any && !report_id) continue;
+          tf_buf_printf(&b, ",\"%s\":{", pass ? "proto" : "fail");
+          for (int k = 0; k < n; ++k)
+            if (v[k] > 0) {
+              tf_buf_printf(&b, "%s\"%s\":%lld", first ? "" : ",", names[k], v[k]);
+              first = 0;
+            }
+          tf_buf_puts(&b, "}");
+        }
+        if (report_id) tf_buf_printf(&b, ",\"day_first\":%d", d->hs[i].day_first ? 1 : 0);
+      }
+      /* 34.9.7: moves and outcome, each when it has a count */
+      if (!report_id || tf__telemetry_moves) {
+        if (d->hs[i].n_mv) {
+          tf_buf_puts(&b, ",\"moves\":[");
+          for (int k = 0; k < d->hs[i].n_mv; ++k) {
+            tf_buf_puts(&b, k ? ",{\"to\":" : "{\"to\":");
+            tf_buf_json_str(&b, d->hs[i].mv[k].to);
+            tf_buf_printf(&b, ",\"why\":\"%s\",\"n\":%lld}", kMoveWhy[d->hs[i].mv[k].why], d->hs[i].mv[k].n);
+          }
+          tf_buf_puts(&b, "]");
+        }
+        long long anyo = 0;
+        for (int k = 0; k < 6; ++k) anyo += d->hs[i].out[k];
+        for (int k = 0; k < TF_CLS_N; ++k) anyo += d->hs[i].out_failed[k];
+        if (anyo) {
+          int first = 1;
+          tf_buf_puts(&b, ",\"outcome\":{");
+          for (int k = 0; k < 6; ++k) {
+            if (k == 1) {
+              int f1 = 1;
+              for (int q = 0; q < TF_CLS_N; ++q)
+                if (d->hs[i].out_failed[q] > 0) {
+                  tf_buf_printf(&b, "%s%s\"%s\":%lld", f1 ? (first ? "\"failed\":{" : ",\"failed\":{") : ",", "", tf__cls_names[q], d->hs[i].out_failed[q]);
+                  f1 = 0;
+                  first = 0;
+                }
+              if (!f1) tf_buf_puts(&b, "}");
+              continue;
+            }
+            if (d->hs[i].out[k] > 0) {
+              tf_buf_printf(&b, "%s\"%s\":%lld", first ? "" : ",", kOutcome[k], d->hs[i].out[k]);
+              first = 0;
+            }
+          }
+          tf_buf_puts(&b, "}");
+        }
+      }
+      tf_buf_puts(&b, "}");
     }
     tf_buf_puts(&b, "]");
   }
+  /* 4.0.5 (API_40.md 37.4): `api`, every field in every entry; on disk always, in a delta while the server takes it */
+  if (d->n_api && (!report_id || tf__telemetry_api)) {
+    tf_buf_puts(&b, ",\"api\":[");
+    for (int i = 0; i < d->n_api; ++i) {
+      const ApiEntry *e = &d->api[i];
+      tf_buf_printf(&b, "%s{\"host\":", i ? "," : "");
+      tf_buf_json_str(&b, e->host);
+      tf_buf_printf(&b, ",\"route\":\"%s\",\"requests\":%lld,\"fail\":{", tf__api_routes[e->route], e->requests);
+      int f = 1;
+      for (int k = 0; k < TF_CLS_N; ++k)
+        if (e->fail[k] > 0) {
+          tf_buf_printf(&b, "%s\"%s\":%lld", f ? "" : ",", tf__cls_names[k], e->fail[k]);
+          f = 0;
+        }
+      tf_buf_puts(&b, "},\"total_ms\":[");
+      for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", e->total[k]);
+      tf_buf_printf(&b, "],\"new_conn\":%lld,\"reused\":%lld,\"connect_ms\":[", e->new_conn, e->reused);
+      for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", e->connect[k]);
+      tf_buf_puts(&b, "],\"proto\":{");
+      static const char *const pk[3] = {"h1", "h2", "h3"};
+      f = 1;
+      for (int k = 0; k < 3; ++k)
+        if (e->proto[k] > 0) {
+          tf_buf_printf(&b, "%s\"%s\":%lld", f ? "" : ",", pk[k], e->proto[k]);
+          f = 0;
+        }
+      tf_buf_puts(&b, "},\"moves\":[");
+      for (int k = 0; k < e->n_mv; ++k) {
+        tf_buf_printf(&b, "%s{\"to\":", k ? "," : "");
+        tf_buf_json_str(&b, e->mv[k].to);
+        tf_buf_printf(&b, ",\"why\":\"%s\",\"n\":%lld}", tf__cls_names[e->mv[k].why], e->mv[k].n);
+      }
+      tf_buf_puts(&b, "]");
+      if (report_id) tf_buf_printf(&b, ",\"day_first\":%d", e->day_first);
+      tf_buf_puts(&b, "}");
+    }
+    tf_buf_puts(&b, "]");
+  }
+  /* 4.0.5 (API_40.md 37.5): `ready`, all four fields */
+  if (d->has_ready && (!report_id || tf__telemetry_ready)) {
+    tf_buf_puts(&b, ",\"ready\":{\"first\":[");
+    for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->ready_first[k]);
+    tf_buf_puts(&b, "],\"later\":[");
+    for (int k = 0; k < 9; ++k) tf_buf_printf(&b, "%s%lld", k ? "," : "", d->ready_later[k]);
+    tf_buf_printf(&b, "],\"not_ready\":%lld", d->ready_not);
+    if (report_id) tf_buf_printf(&b, ",\"day_first\":%d", d->ready_day_first);
+    tf_buf_puts(&b, "}");
+  }
   if (report_id) tf_buf_printf(&b, ",\"report_id\":\"%s\"", report_id);
+  else if (d->hs_rid[0]) tf_buf_printf(&b, ",\"hosts_rid\":\"%s\"", d->hs_rid);
   write_count(&b, "launches", d->launches);
   write_count(&b, "ayahs", d->ayahs > 0 ? d->ayahs : 0);
   write_count(&b, "app_ayahs", d->app_ayahs > 0 ? d->app_ayahs : 0);
@@ -1619,6 +2133,7 @@ static char *day_body(const TfClient *c, const char *day, const Day *d, const ch
     if (!first) tf_buf_puts(&b, "}");
   }
   (void)any_surah;
+  write_ayah_counts(&b, d, report_id == NULL, t_ayah_keep); /* 22.7: no group of flags.metrics touches it */
   /* 17.8 and 17.9, by group (the draft: absent = on; the signed config's flags.metrics.<group> false turns one off,
    * and then nothing of it is sent): juz (juz_ayahs), hours (hour_speech_s), lengths (take_s, session_s), learner
    * (learner, learner_gap, streak), repeats (repeat_ayahs), health (recited_takes, lease), judged (judged,
@@ -1769,8 +2284,9 @@ static void day_save(const TfClient *c, const char *day, const Day *d) {
   free(body);
 }
 
-/* SDK 4.0 (owner, 11-16): always on for every app; the signed config's flags.analytics false is the only off */
-int tf__client_telemetry_on(const TfClient *c) { return tf__client_flag(c, "analytics", 1); }
+/* SDK 4.0: always on for every app; the signed config's flags.analytics false is the only off */
+int tf__telemetry_test_off;
+int tf__client_telemetry_on(const TfClient *c) { return !tf__telemetry_test_off && tf__client_flag(c, "analytics", 1); }
 
 /* +n to one of today's top-level counters: launches, share_asked, share_yes, share_no */
 void tf__telemetry_add(TfClient *c, const char *field, long long n) {
@@ -1818,28 +2334,280 @@ void tf__client_count_download(TfClient *c, const char *version, const char *bui
   tf_mutex_unlock(&c->tlock);
 }
 
-/* 4.0.2 (STEERING_40.md 34.6): per models host per UTC day, sent in `hosts` (the server takes it from 2026-11-21);
- * 0 keeps them on the device and sends none */
-int tf__telemetry_hosts = 1;
-double (*tf__dl_clock)(void);
-double tf__dl_now(void) { return tf__dl_clock ? tf__dl_clock() : tf__now_s(); }
-static const double kTtfbMs[8] = {100, 250, 500, 1000, 1500, 3000, 6000, 10000};
-static const double kKbps[9] = {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
-void tf__client_count_host(TfClient *c, const char *host, int unreachable, double ttfb_ms, long long bytes, double body_s, int file_done) {
-  if (!c || !host || strlen(host) >= TF_EP_HOST || !tf__ep_host_allowed(host, strlen(host)) || !tf__client_telemetry_on(c)) return;
+/* 38.8: under 250, 500, ... 60000 ms, and over; a time on a bound goes in the bucket above it */
+int tf__resume_bucket(long long ms) {
+  int b = 0;
+  while (b < 8 && (double)ms >= kResumeMsV[b]) ++b;
+  return b;
+}
+/* 38.8, the reference's downloads_problem: the server's check of the continuity fields of a downloads entry */
+static int cont_count(const TfJson *v) { return v && tf_json_is_int(v) && v->num >= 0 && v->num <= 10000000; }
+const char *tf__downloads_problem(const TfJson *e) {
+  static char why[48];
+  static const char *const plain[2] = {"resumed_kb", "handed"};
+  for (int i = 0; i < 2; ++i)
+    if (tf_json_get(e, plain[i]) && !cont_count(tf_json_get(e, plain[i]))) return plain[i];
+  const TfJson *rm = tf_json_get(e, "resume_ms");
+  long long rsum = 0;
+  if (rm) {
+    if (rm->type != TJ_ARR || rm->n != 9) return "resume_ms";
+    for (int k = 0; k < 9; ++k) {
+      if (!cont_count(&rm->kids[k])) return "resume_ms";
+      rsum += (long long)rm->kids[k].num;
+    }
+  }
+  long long csum = 0, cstart = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    const TfJson *o = tf_json_get(e, pass ? "restarted" : "continued");
+    if (!o) continue;
+    if (o->type != TJ_OBJ) return pass ? "restarted" : "continued";
+    for (int k = 0; k < o->n; ++k) {
+      int known = 0;
+      for (int q = 0; q < (pass ? 5 : 3) && !known; ++q) known = !strcmp(o->kids[k].key, pass ? kRestarted[q] : kContinued[q]);
+      if (!known || !cont_count(&o->kids[k])) {
+        snprintf(why, sizeof why, "%s.%s", pass ? "restarted" : "continued", o->kids[k].key);
+        return why;
+      }
+      if (!pass) {
+        csum += (long long)o->kids[k].num;
+        if (!strcmp(o->kids[k].key, "start")) cstart = (long long)o->kids[k].num;
+      }
+    }
+  }
+  if (rsum > cstart) return "resume_ms";
+  const TfJson *kb = tf_json_get(e, "resumed_kb");
+  if (kb && kb->num > 0 && !csum) return "resumed_kb";
+  return NULL;
+}
+/* 4.0.5 (CONTINUITY_40.md 38.8): the downloads entry's continuity fields, kept from the first start and sent from an SDK
+ * that says 4.0.5 or later (the live server takes them so, 38.9, checked with a self-test body) */
+int tf__telemetry_continuity = 1;
+const char *tf__sdk_version_test;
+void tf__client_count_continuity(TfClient *c, const char *version, const char *build, const char *field, long long n) {
+  if (!c || !version || !build || !field || !tf__client_telemetry_on(c)) return;
   tf_mutex_lock(&c->tlock);
   char day[11];
   day_utc(day, 0);
   Day d;
   day_load(c, day, &d);
   int k = 0;
-  while (k < d.n_hs && strcmp(d.hs[k].host, host)) ++k;
-  if (k == d.n_hs && d.n_hs < TF_HOSTS_MAX) { /* at most 8 hosts a day: a ninth is counted nowhere */
-    memset(&d.hs[k], 0, sizeof d.hs[k]);
-    snprintf(d.hs[k].host, sizeof d.hs[k].host, "%s", host);
-    d.n_hs++;
+  while (k < d.n_dl && (strcmp(d.dl[k].revision, version) || strcmp(d.dl[k].build, build))) ++k;
+  if (k == d.n_dl && d.n_dl < MAX_DOWNLOADS) {
+    memset(&d.dl[k], 0, sizeof d.dl[k]);
+    snprintf(d.dl[k].revision, sizeof d.dl[k].revision, "%s", version);
+    snprintf(d.dl[k].build, sizeof d.dl[k].build, "%s", build);
+    d.n_dl++;
   }
-  if (k < d.n_hs) {
+  if (k < d.n_dl) {
+    if (!strcmp(field, "resumed_kb")) {
+      d.dl[k].resumed_kb += n > 0 ? n : 0;
+    } else if (!strcmp(field, "resume_ms")) {
+      d.dl[k].resume_ms[tf__resume_bucket(n)]++;
+    } else if (!strncmp(field, "continued.", 10)) {
+      for (int i = 0; i < 3; ++i) d.dl[k].cont[i] += !strcmp(field + 10, kContinued[i]);
+    } else if (!strncmp(field, "restarted.", 10)) {
+      for (int i = 0; i < 5; ++i) d.dl[k].restarted[i] += !strcmp(field + 10, kRestarted[i]) ? n : 0;
+    }
+    day_save(c, day, &d);
+  }
+  tf_mutex_unlock(&c->tlock);
+}
+/* 4.0.2 (STEERING_40.md 34.6): per models host per UTC day, sent in `hosts` (the live server takes it);
+ * 0 keeps them on the device and sends none */
+int tf__telemetry_hosts = 1;
+double (*tf__dl_clock)(void);
+double tf__dl_now(void) { return tf__dl_clock ? tf__dl_clock() : tf__now_s(); }
+static const double kTtfbMs[8] = {100, 250, 500, 1000, 1500, 3000, 6000, 10000};
+static const double kKbps[9] = {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
+/* 4.0.5 (34.9.3, 34.9.4): what the day's sends of host counts left: the hosts sealed in an entry (day_first), the sends
+ * after a download (DL_SENDS) and the move pairs counted (34.9.7: at most 32 a day). Kept in <storage>/hosts-days.json
+ * for the days still open (today and yesterday), written when it changes. */
+int tf__telemetry_hosts49 = 1;
+int tf__telemetry_moves = 1; /* 34.9.7: the live /v1/events takes moves and outcome (checked with a self-test body) */
+int tf__dl_sends_max = 4;
+typedef struct {
+  char day[11];
+  char sealed[TF_HOSTS_MAX][TF_EP_HOST];
+  int n_sealed, dl_sends;
+  struct {
+    char from[TF_EP_HOST], to[TF_EP_HOST];
+    int why;
+  } pair[32];
+  int n_pair;
+} HostsDay;
+static void hday_load(const TfClient *c, const char *day, HostsDay *h) {
+  memset(h, 0, sizeof *h);
+  snprintf(h->day, sizeof h->day, "%s", day);
+  char *p = spath(c, "hosts-days.json"), *text = NULL;
+  size_t n = 0;
+  TfJson *j = p && !tf_read_file(p, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
+  free(p);
+  free(text);
+  const TfJson *days = tf_json_get(j, "days");
+  for (int i = 0; days && days->type == TJ_ARR && i < days->n; ++i) {
+    const TfJson *x = &days->kids[i];
+    const char *dd = tf_json_str(tf_json_get(x, "day"));
+    if (!dd || strcmp(dd, day)) continue;
+    const TfJson *se = tf_json_get(x, "sealed"), *pr = tf_json_get(x, "pairs");
+    for (int k = 0; se && se->type == TJ_ARR && k < se->n && h->n_sealed < TF_HOSTS_MAX; ++k)
+      if (tf_json_str(&se->kids[k]) && strlen(se->kids[k].str) < TF_EP_HOST) snprintf(h->sealed[h->n_sealed++], TF_EP_HOST, "%s", se->kids[k].str);
+    h->dl_sends = (int)num(x, "dl_sends");
+    for (int k = 0; pr && pr->type == TJ_ARR && k < pr->n && h->n_pair < 32; ++k) {
+      const TfJson *q = &pr->kids[k];
+      if (q->type != TJ_ARR || q->n != 3 || !tf_json_str(&q->kids[0]) || !tf_json_str(&q->kids[1]) || q->kids[2].type != TJ_NUM) continue;
+      if (strlen(q->kids[0].str) >= TF_EP_HOST || strlen(q->kids[1].str) >= TF_EP_HOST) continue;
+      snprintf(h->pair[h->n_pair].from, TF_EP_HOST, "%s", q->kids[0].str);
+      snprintf(h->pair[h->n_pair].to, TF_EP_HOST, "%s", q->kids[1].str);
+      h->pair[h->n_pair++].why = (int)q->kids[2].num;
+    }
+  }
+  tf_json_free(j);
+}
+static void hday_write(TfBuf *b, const HostsDay *h) {
+  tf_buf_printf(b, "{\"day\":\"%s\",\"dl_sends\":%d,\"sealed\":[", h->day, h->dl_sends);
+  for (int i = 0; i < h->n_sealed; ++i) {
+    if (i) tf_buf_puts(b, ",");
+    tf_buf_json_str(b, h->sealed[i]);
+  }
+  tf_buf_puts(b, "],\"pairs\":[");
+  for (int i = 0; i < h->n_pair; ++i) {
+    tf_buf_puts(b, i ? ",[" : "[");
+    tf_buf_json_str(b, h->pair[i].from);
+    tf_buf_puts(b, ",");
+    tf_buf_json_str(b, h->pair[i].to);
+    tf_buf_printf(b, ",%d]", h->pair[i].why);
+  }
+  tf_buf_puts(b, "]}");
+}
+/* this day's state, and the other day still open (today's and yesterday's) kept beside it */
+static void hday_save(const TfClient *c, const HostsDay *h) {
+  char today[11], yday[11];
+  day_utc(today, 0);
+  day_utc(yday, -86400);
+  HostsDay other;
+  const char *od = !strcmp(h->day, today) ? yday : today;
+  hday_load(c, od, &other);
+  TfBuf b;
+  tf_buf_init(&b);
+  tf_buf_puts(&b, "{\"v\":1,\"days\":[");
+  hday_write(&b, h);
+  if ((!strcmp(h->day, today) || !strcmp(h->day, yday)) && (other.n_sealed || other.dl_sends || other.n_pair)) {
+    tf_buf_puts(&b, ",");
+    hday_write(&b, &other);
+  }
+  tf_buf_puts(&b, "]}\n");
+  char *p = spath(c, "hosts-days.json");
+  if (p && b.p) tf_write_file(p, b.p, b.n);
+  free(p);
+  tf_buf_free(&b);
+}
+static int hday_sealed(const HostsDay *h, const char *host) {
+  for (int i = 0; i < h->n_sealed; ++i)
+    if (!strcmp(h->sealed[i], host)) return 1;
+  return 0;
+}
+/* 34.9.4: the entries of a delta about to be sealed get day_first, 1 for a host's first entry sealed that day */
+static void hday_mark(const TfClient *c, const char *day, Day *d) {
+  HostsDay h;
+  hday_load(c, day, &h);
+  for (int i = 0; i < d->n_hs; ++i) {
+    d->hs[i].day_first = !hday_sealed(&h, d->hs[i].host);
+    if (d->hs[i].day_first && h.n_sealed < TF_HOSTS_MAX) snprintf(h.sealed[h.n_sealed++], TF_EP_HOST, "%s", d->hs[i].host);
+  }
+  if (d->n_hs) hday_save(c, &h);
+}
+/* the entry of `host` in the day's pending counts, made when the day has room: 34.6's 8 hosts a day are counted across all
+ * of its sends (34.9.3 item 6: a ninth is counted nowhere); -1 when there is none */
+static int host_entry(const TfClient *c, const char *day, Day *d, const char *host) {
+  int k = 0;
+  while (k < d->n_hs && strcmp(d->hs[k].host, host)) ++k;
+  if (k < d->n_hs) return k;
+  HostsDay h;
+  hday_load(c, day, &h);
+  int others = 0;
+  for (int i = 0; i < h.n_sealed; ++i) {
+    int pending = 0;
+    for (int q = 0; q < d->n_hs && !pending; ++q) pending = !strcmp(d->hs[q].host, h.sealed[i]);
+    others += !pending;
+  }
+  if (!hday_sealed(&h, host) && d->n_hs + others >= TF_HOSTS_MAX) return -1;
+  if (d->n_hs >= TF_HOSTS_MAX) return -1;
+  memset(&d->hs[k], 0, sizeof d->hs[k]);
+  snprintf(d->hs[k].host, sizeof d->hs[k].host, "%s", host);
+  d->n_hs++;
+  return k;
+}
+static int host_ok(const char *host) { return host && strlen(host) < TF_EP_HOST && tf__ep_host_allowed(host, strlen(host)); }
+void tf__client_count_move(TfClient *c, const char *from, const char *to, int why) {
+  if (!c || !host_ok(from) || !host_ok(to) || !strcmp(from, to) || why < 0 || why >= TF_CLS_N + 2 || !tf__client_telemetry_on(c)) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  HostsDay h;
+  hday_load(c, day, &h);
+  int seen = 0;
+  for (int i = 0; i < h.n_pair && !seen; ++i) seen = !strcmp(h.pair[i].from, from) && !strcmp(h.pair[i].to, to) && h.pair[i].why == why;
+  const int k = seen || h.n_pair < 32 ? host_entry(c, day, &d, from) : -1; /* 34.9.7 item 4: at most 32 pairs a day */
+  if (k >= 0) {
+    int m = 0;
+    while (m < d.hs[k].n_mv && (strcmp(d.hs[k].mv[m].to, to) || d.hs[k].mv[m].why != why)) ++m;
+    if (m == d.hs[k].n_mv && m < 8) {
+      snprintf(d.hs[k].mv[m].to, TF_EP_HOST, "%s", to);
+      d.hs[k].mv[m].why = why;
+      d.hs[k].mv[m].n = 0;
+      d.hs[k].n_mv++;
+    }
+    if (m < d.hs[k].n_mv) {
+      d.hs[k].mv[m].n++;
+      if (!seen) {
+        snprintf(h.pair[h.n_pair].from, TF_EP_HOST, "%s", from);
+        snprintf(h.pair[h.n_pair].to, TF_EP_HOST, "%s", to);
+        h.pair[h.n_pair++].why = why;
+        hday_save(c, &h);
+      }
+      day_save(c, day, &d);
+    }
+  }
+  tf_mutex_unlock(&c->tlock);
+}
+void tf__client_count_outcome(TfClient *c, const char *host, const char *what, int cls) {
+  if (!c || !host_ok(host) || !what || !tf__client_telemetry_on(c)) return;
+  int w = -1;
+  for (int i = 0; i < 6; ++i)
+    if (!strcmp(what, kOutcome[i])) w = i;
+  if (w < 0) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  const int k = host_entry(c, day, &d, host);
+  if (k >= 0) {
+    if (w == 1) d.hs[k].out_failed[cls >= 0 && cls < TF_CLS_N ? cls : TF_CLS_NO_ANSWER]++;
+    else d.hs[k].out[w]++;
+    day_save(c, day, &d);
+  }
+  tf_mutex_unlock(&c->tlock);
+}
+void tf__client_count_host(TfClient *c, const char *host, int unreachable, double ttfb_ms, long long bytes, double body_s, int file_done, int cls,
+                           int proto) {
+  if (!c || !host || strlen(host) >= TF_EP_HOST || !tf__ep_host_allowed(host, strlen(host)) || !tf__client_telemetry_on(c)) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  const int k = host_entry(c, day, &d, host);
+  if (k >= 0) {
+    if (cls >= 0 && cls < TF_CLS_N) d.hs[k].fail[cls]++; /* 34.9.1: the request's class, when it ends */
+    if (file_done == 3) {
+      day_save(c, day, &d);
+      tf_mutex_unlock(&c->tlock);
+      return;
+    }
+    if (proto >= 1 && proto <= 3 && file_done < 2) d.hs[k].proto[proto - 1]++;
     d.hs[k].files += file_done != 0;
     if (file_done < 2) { /* 2: a file's last byte noted alone, no request of its own */
       d.hs[k].requests++;
@@ -1862,15 +2630,311 @@ void tf__client_count_host(TfClient *c, const char *host, int unreachable, doubl
   }
   tf_mutex_unlock(&c->tlock);
 }
+/* 4.0.5 (SPLIT_40.md 35.9): 0 until the server takes the five fields of section 35 (a closed body: an SDK must not send
+ * them earlier); they are counted and kept from the first start all the same */
+int tf__telemetry_split = 0;
+void tf__client_count_split(TfClient *c, const char *host, const char *field, long long n) {
+  if (!c || !host || !field || strlen(host) >= TF_EP_HOST || !tf__ep_host_allowed(host, strlen(host)) || !tf__client_telemetry_on(c)) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  const int k = host_entry(c, day, &d, host);
+  if (k >= 0) {
+    if (!strcmp(field, "hedged")) d.hs[k].hedged += n;
+    else if (!strcmp(field, "slow_switches")) d.hs[k].slow_switches += n;
+    else if (!strcmp(field, "probes")) d.hs[k].probes += n;
+    else if (!strcmp(field, "would_probe")) d.hs[k].would_probe += n;
+    else if (!strcmp(field, "gain") && n >= 0 && n < 6) d.hs[k].gain[n]++;
+    else if (!strcmp(field, "wasted") && n > 0) d.hs[k].wasted_b += n;
+    else if (!strcmp(field, "arms_count")) d.hs[k].arms[n ? 1 : 0]++;
+    else if (!strcmp(field, "arms_acted")) d.hs[k].arms[n ? 3 : 2]++;
+    else if (!strcmp(field, "bad_body")) d.hs[k].fail[TF_CLS_BAD_BODY] += n; /* 35.7 item 3: the decide's count */
+    day_save(c, day, &d);
+  }
+  tf_mutex_unlock(&c->tlock);
+}
+/* ------------------------------------------------------------------ 4.0.5, API_40.md section 37 */
+int tf__telemetry_api = 1, tf__telemetry_ready = 1; /* the live server takes both */
+const char *const tf__api_routes[TF_API_ROUTES] = {"config", "challenge", "attest", "assert", "register", "lease", "events", "issues", "sharing"};
+int tf__api_route(const char *method, const char *path) {
+  static const struct {
+    const char *m, *p;
+    int r;
+  } k[] = {{"GET", "/v1/config", 0},  {"GET", "/v1/attest/challenge", 1}, {"POST", "/v1/attest", 2}, {"POST", "/v1/attest/assert", 3},
+           {"POST", "/v1/register", 4}, {"POST", "/v1/model-key", 5},      {"POST", "/v1/events", 6}, {"POST", "/v1/issues", 7}};
+  if (!method || !path) return -1;
+  const size_t n = strcspn(path, "?");
+  for (size_t i = 0; i < sizeof k / sizeof k[0]; ++i)
+    if (!strcmp(method, k[i].m) && strlen(k[i].p) == n && !strncmp(path, k[i].p, n)) return k[i].r;
+  static const char *const share[2] = {"/v1/uploads", "/v1/contributions"};
+  for (int i = 0; i < 2; ++i) {
+    const size_t sl = strlen(share[i]);
+    if (n >= sl && !strncmp(path, share[i], sl) && (n == sl || path[sl] == '/')) return 8;
+  }
+  return -1;
+}
+static int bucket_of(double v, const double *b) {
+  int i = 0;
+  while (i < 8 && v >= b[i]) ++i;
+  return i;
+}
+int tf__api_bucket_ms(double ms) {
+  static const double b[8] = {50, 100, 200, 300, 500, 1000, 2000, 5000};
+  return bucket_of(ms, b);
+}
+int tf__api_bucket_s(double sec) {
+  static const double b[8] = {1, 2, 5, 10, 30, 60, 120, 300};
+  return bucket_of(sec, b);
+}
+/* The day's state of 37.4's bounds and day_first, kept beside the day's telemetry (api-days.json) for the last three UTC
+ * days: the (host, route) pairs counted (the 12), the (to, why) of each pair's moves (the 4), the routes sealed (each
+ * route's first sealed entry of the day says day_first 1) and whether a ready count was sealed. */
+#define API_DAYS 3
+typedef struct {
+  char day[11];
+  int n_pairs, n_moves, ready_sealed;
+  unsigned sealed;
+  struct {
+    char host[TF_EP_HOST];
+    int route;
+  } pairs[TF_API_MAX];
+  struct {
+    int pair, why;
+    char to[TF_EP_HOST];
+  } moves[TF_API_MAX * TF_API_MOVES];
+} ApiDay;
+static void api_days_load(const TfClient *c, ApiDay *d, int *n) {
+  *n = 0;
+  char *p = spath(c, "api-days.json"), *text = NULL;
+  size_t tn = 0;
+  TfJson *j = p && !tf_read_file(p, &text, &tn) ? tf_json_parse(text, tn, NULL) : NULL;
+  free(p);
+  free(text);
+  const TfJson *ds = tf_json_get(j, "days");
+  for (int i = 0; ds && ds->type == TJ_ARR && i < ds->n && *n < API_DAYS; ++i) {
+    const TfJson *x = &ds->kids[i];
+    const char *day = tf_json_str(tf_json_get(x, "day"));
+    if (!day || strlen(day) != 10) continue;
+    ApiDay *a = &d[(*n)++];
+    memset(a, 0, sizeof *a);
+    snprintf(a->day, sizeof a->day, "%s", day);
+    a->sealed = (unsigned)num(x, "sealed");
+    a->ready_sealed = num(x, "ready_sealed") != 0;
+    const TfJson *pr = tf_json_get(x, "pairs"), *mv = tf_json_get(x, "moves");
+    for (int k = 0; pr && pr->type == TJ_ARR && k < pr->n && a->n_pairs < TF_API_MAX; ++k) {
+      const TfJson *e = &pr->kids[k];
+      if (e->type != TJ_ARR || e->n != 2 || !tf_json_str(&e->kids[0]) || strlen(e->kids[0].str) >= TF_EP_HOST || e->kids[1].type != TJ_NUM) continue;
+      snprintf(a->pairs[a->n_pairs].host, TF_EP_HOST, "%s", e->kids[0].str);
+      a->pairs[a->n_pairs++].route = (int)e->kids[1].num;
+    }
+    for (int k = 0; mv && mv->type == TJ_ARR && k < mv->n && a->n_moves < TF_API_MAX * TF_API_MOVES; ++k) {
+      const TfJson *e = &mv->kids[k];
+      if (e->type != TJ_ARR || e->n != 3 || e->kids[0].type != TJ_NUM || !tf_json_str(&e->kids[1]) || strlen(e->kids[1].str) >= TF_EP_HOST ||
+          e->kids[2].type != TJ_NUM)
+        continue;
+      a->moves[a->n_moves].pair = (int)e->kids[0].num;
+      snprintf(a->moves[a->n_moves].to, TF_EP_HOST, "%s", e->kids[1].str);
+      a->moves[a->n_moves++].why = (int)e->kids[2].num;
+    }
+  }
+  tf_json_free(j);
+}
+static void api_days_save(const TfClient *c, const ApiDay *d, int n) {
+  TfBuf b;
+  tf_buf_init(&b);
+  tf_buf_puts(&b, "{\"v\":1,\"days\":[");
+  for (int i = 0; i < n; ++i) {
+    const ApiDay *a = &d[i];
+    tf_buf_printf(&b, "%s{\"day\":\"%s\",\"sealed\":%u,\"ready_sealed\":%d,\"pairs\":[", i ? "," : "", a->day, a->sealed, a->ready_sealed);
+    for (int k = 0; k < a->n_pairs; ++k) {
+      tf_buf_printf(&b, "%s[", k ? "," : "");
+      tf_buf_json_str(&b, a->pairs[k].host);
+      tf_buf_printf(&b, ",%d]", a->pairs[k].route);
+    }
+    tf_buf_puts(&b, "],\"moves\":[");
+    for (int k = 0; k < a->n_moves; ++k) {
+      tf_buf_printf(&b, "%s[%d,", k ? "," : "", a->moves[k].pair);
+      tf_buf_json_str(&b, a->moves[k].to);
+      tf_buf_printf(&b, ",%d]", a->moves[k].why);
+    }
+    tf_buf_puts(&b, "]}");
+  }
+  tf_buf_puts(&b, "]}\n");
+  char *p = spath(c, "api-days.json");
+  if (p && b.p) tf_write_file(p, b.p, b.n);
+  free(p);
+  tf_buf_free(&b);
+}
+/* the state of `day` (made when absent; the oldest of three goes) */
+static ApiDay *api_day_of(ApiDay *d, int *n, const char *day) {
+  for (int i = 0; i < *n; ++i)
+    if (!strcmp(d[i].day, day)) return &d[i];
+  int at = *n < API_DAYS ? (*n)++ : 0;
+  if (at == 0 && *n == API_DAYS)
+    for (int i = 1; i < API_DAYS; ++i)
+      if (strcmp(d[i].day, d[at].day) < 0) at = i;
+  memset(&d[at], 0, sizeof d[at]);
+  snprintf(d[at].day, sizeof d[at].day, "%s", day);
+  return &d[at];
+}
+/* 37.3 item 7, 37.5 item 6: a delta of `day` being sealed: day_first 1 on the first entry of each route sealed that day,
+ * whichever host, and on the day's first ready (the tlock held) */
+static void api_day_first(TfClient *c, const char *day, Day *d) {
+  const int api = tf__telemetry_api && d->n_api, ready = tf__telemetry_ready && d->has_ready;
+  if (!api && !ready) return;
+  ApiDay *s = (ApiDay *)calloc(API_DAYS, sizeof *s);
+  if (!s) return;
+  int n = 0;
+  api_days_load(c, s, &n);
+  ApiDay *a = api_day_of(s, &n, day);
+  for (int i = 0; api && i < d->n_api; ++i) {
+    const unsigned bit = 1u << d->api[i].route;
+    d->api[i].day_first = !(a->sealed & bit);
+    a->sealed |= bit;
+  }
+  if (ready) {
+    d->ready_day_first = !a->ready_sealed;
+    a->ready_sealed = 1;
+  }
+  api_days_save(c, s, n);
+  free(s);
+}
+static int api_host_ok(const char *host) { return host && strlen(host) < TF_EP_HOST && tf__ep_host_allowed(host, strlen(host)); }
+/* the day's entry of (host, route), made when the day has room for the pair; NULL when not (the tlock held) */
+static ApiEntry *api_entry(Day *d, ApiDay *a, const char *host, int route, int *pair, int *changed) {
+  int k = 0;
+  while (k < a->n_pairs && (a->pairs[k].route != route || strcmp(a->pairs[k].host, host))) ++k;
+  if (k == a->n_pairs) {
+    if (a->n_pairs >= TF_API_MAX) return NULL; /* a 13th pair of the day is not counted */
+    snprintf(a->pairs[k].host, TF_EP_HOST, "%s", host);
+    a->pairs[k].route = route;
+    a->n_pairs++;
+    *changed = 1;
+  }
+  *pair = k;
+  int i = 0;
+  while (i < d->n_api && (d->api[i].route != route || strcmp(d->api[i].host, host))) ++i;
+  if (i == d->n_api) {
+    if (d->n_api >= TF_API_MAX) return NULL;
+    memset(&d->api[i], 0, sizeof d->api[i]);
+    snprintf(d->api[i].host, TF_EP_HOST, "%s", host);
+    d->api[i].route = route;
+    d->n_api++;
+  }
+  return &d->api[i];
+}
+void tf__client_count_api(TfClient *c, const char *host, int route, int cls, double total_ms, int conn_new, double connect_ms, int proto) {
+  if (!c || route < 0 || route >= TF_API_ROUTES || !api_host_ok(host) || !tf__client_telemetry_on(c)) return;
+  ApiDay *s = (ApiDay *)calloc(API_DAYS, sizeof *s);
+  if (!s) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  int n = 0, pair = -1, changed = 0;
+  api_days_load(c, s, &n);
+  ApiDay *a = api_day_of(s, &n, day);
+  ApiEntry *e = api_entry(&d, a, host, route, &pair, &changed);
+  if (e) {
+    e->requests++;
+    if (cls >= 0 && cls < TF_CLS_N) e->fail[cls]++;
+    if (total_ms >= 0) e->total[tf__api_bucket_ms(total_ms)]++;
+    if (conn_new == 1) {
+      e->new_conn++;
+      if (connect_ms >= 0) e->connect[tf__api_bucket_ms(connect_ms)]++;
+    } else if (conn_new == 0) {
+      e->reused++;
+    }
+    if (proto >= 1 && proto <= 3) e->proto[proto - 1]++;
+    day_save(c, day, &d);
+  }
+  if (changed) api_days_save(c, s, n);
+  tf_mutex_unlock(&c->tlock);
+  free(s);
+}
+void tf__client_count_api_move(TfClient *c, const char *host, int route, const char *to, int why) {
+  if (!c || route < 0 || route >= TF_API_ROUTES || why < 0 || why >= TF_CLS_N || !api_host_ok(host) || !api_host_ok(to) || !strcmp(host, to) ||
+      !tf__client_telemetry_on(c))
+    return;
+  ApiDay *s = (ApiDay *)calloc(API_DAYS, sizeof *s);
+  if (!s) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  int n = 0, pair = -1, changed = 0;
+  api_days_load(c, s, &n);
+  ApiDay *a = api_day_of(s, &n, day);
+  ApiEntry *e = api_entry(&d, a, host, route, &pair, &changed);
+  int seen = 0, distinct = 0;
+  for (int k = 0; e && k < a->n_moves; ++k)
+    if (a->moves[k].pair == pair) {
+      distinct++;
+      seen |= a->moves[k].why == why && !strcmp(a->moves[k].to, to);
+    }
+  if (e && !seen && distinct < TF_API_MOVES && a->n_moves < TF_API_MAX * TF_API_MOVES) {
+    a->moves[a->n_moves].pair = pair;
+    a->moves[a->n_moves].why = why;
+    snprintf(a->moves[a->n_moves].to, TF_EP_HOST, "%s", to);
+    a->n_moves++;
+    changed = 1;
+    seen = 1;
+  }
+  if (e && seen) { /* a move of a 5th (to, why) of the day is not counted */
+    int k = 0;
+    while (k < e->n_mv && (e->mv[k].why != why || strcmp(e->mv[k].to, to))) ++k;
+    if (k == e->n_mv && e->n_mv < TF_API_MOVES) {
+      snprintf(e->mv[k].to, TF_EP_HOST, "%s", to);
+      e->mv[k].why = why;
+      e->mv[k].n = 0;
+      e->n_mv++;
+    }
+    if (k < e->n_mv) e->mv[k].n++;
+    day_save(c, day, &d);
+  }
+  if (changed) api_days_save(c, s, n);
+  tf_mutex_unlock(&c->tlock);
+  free(s);
+}
+void tf__client_count_ready_kind(TfClient *c, int kind, double seconds) {
+  if (!c || !tf__client_telemetry_on(c)) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  d.has_ready = 1;
+  if (kind == 2) d.ready_not++;
+  else if (kind == 0) d.ready_first[tf__api_bucket_s(seconds < 0 ? 0 : seconds)]++;
+  else d.ready_later[tf__api_bucket_s(seconds < 0 ? 0 : seconds)]++;
+  day_save(c, day, &d);
+  tf_mutex_unlock(&c->tlock);
+}
+void tf__client_count_ready(TfClient *c, int ok, double seconds) {
+  if (c) tf__client_count_ready_kind(c, !ok ? 2 : c->launch_new ? 0 : 1, seconds);
+}
+
 /* 34.6's check, as the server's (tools/steering40.py telemetry_problem): NULL when `hosts` may be sent, else why not */
 const char *tf__hosts_problem(const TfJson *hosts) {
   static const char *const fields[] = {"role", "host", "files", "bytes", "requests", "unreachable", "hedged", "slow_switches", "ttfb_ms", "kbps"};
+  static const char *const more[] = {"fail", "proto", "day_first", "moves", "outcome"}; /* 34.9 (4.0.4) */
   if (!hosts || hosts->type != TJ_ARR || hosts->n > TF_HOSTS_MAX) return "hosts: a list of at most 8";
+  int moves = 0;
   for (int i = 0; i < hosts->n; ++i) {
     const TfJson *h = &hosts->kids[i];
-    if (h->type != TJ_OBJ || h->n != 10) return "exactly the ten fields";
+    if (h->type != TJ_OBJ) return "exactly the ten fields";
     for (int f = 0; f < 10; ++f)
       if (!tf_json_get(h, fields[f])) return "exactly the ten fields";
+    for (int k = 0; k < h->n; ++k) {
+      int known = 0;
+      for (int f = 0; f < 10 && !known; ++f) known = !strcmp(h->kids[k].key, fields[f]);
+      for (int f = 0; f < 5 && !known; ++f) known = !strcmp(h->kids[k].key, more[f]);
+      if (!known) return "the ten fields, and only fail, proto, day_first, moves and outcome beside them";
+    }
     const char *role = tf_json_str(tf_json_get(h, "role")), *host = tf_json_str(tf_json_get(h, "host"));
     if (!role || strcmp(role, "models")) return "role: models";
     if (!host || !tf__ep_host_allowed(host, strlen(host))) return "host: a host of the allow-list";
@@ -1886,10 +2950,103 @@ const char *tf__hosts_problem(const TfJson *hosts) {
       for (int k = 0; k < v->n; ++k)
         if (!tf_json_is_int(&v->kids[k]) || v->kids[k].num < 0) return "a bucket list of whole numbers";
     }
+    /* 34.9.1: closed objects of their keys */
+    for (int pass = 0; pass < 2; ++pass) {
+      const TfJson *v = tf_json_get(h, pass ? "proto" : "fail");
+      if (!v) continue;
+      if (v->type != TJ_OBJ) return "fail and proto: objects";
+      for (int k = 0; k < v->n; ++k) {
+        int known = 0;
+        for (int q = 0; q < (pass ? 3 : TF_CLS_N) && !known; ++q) known = !strcmp(v->kids[k].key, pass ? kProto[q] : tf__cls_names[q]);
+        if (!known || !tf_json_is_int(&v->kids[k]) || v->kids[k].num < 0) return "fail and proto: their keys, whole numbers";
+      }
+    }
+    const TfJson *df = tf_json_get(h, "day_first");
+    if (df && (df->type != TJ_NUM || (df->num != 0 && df->num != 1))) return "day_first: 0 or 1";
+    /* 34.9.7 */
+    const TfJson *mv = tf_json_get(h, "moves");
+    if (mv) {
+      if (mv->type != TJ_ARR) return "moves: a list";
+      for (int k = 0; k < mv->n; ++k) {
+        const TfJson *m = &mv->kids[k];
+        const char *to = tf_json_str(tf_json_get(m, "to")), *why = tf_json_str(tf_json_get(m, "why"));
+        const TfJson *n = tf_json_get(m, "n");
+        if (m->type != TJ_OBJ || m->n != 3 || !to || !why || !n) return "moves: exactly to, why and n";
+        if (!tf__ep_host_allowed(to, strlen(to)) || !strcmp(to, host)) return "moves.to: another host of the allow-list";
+        int w = 0;
+        for (int q = 0; q < TF_CLS_N + 2 && !w; ++q) w = !strcmp(why, kMoveWhy[q]);
+        if (!w) return "moves.why: a class of 34.9.1, slow or hedge";
+        if (!tf_json_is_int(n) || n->num < 1) return "moves.n: 1 or more";
+        for (int q = 0; q < k; ++q)
+          if (!strcmp(tf_json_str(tf_json_get(&mv->kids[q], "to")) ? tf_json_str(tf_json_get(&mv->kids[q], "to")) : "", to) &&
+              !strcmp(tf_json_str(tf_json_get(&mv->kids[q], "why")) ? tf_json_str(tf_json_get(&mv->kids[q], "why")) : "", why))
+            return "moves: a (to, why) twice";
+      }
+      moves += mv->n;
+      if (moves > 32) return "more than 32 moves in the body";
+    }
+    const TfJson *oc = tf_json_get(h, "outcome");
+    if (oc) {
+      if (oc->type != TJ_OBJ) return "outcome: an object";
+      for (int k = 0; k < oc->n; ++k) {
+        int known = 0;
+        for (int q = 0; q < 6 && !known; ++q) known = !strcmp(oc->kids[k].key, kOutcome[q]);
+        if (!known) return "outcome: its keys";
+        const TfJson *v = &oc->kids[k];
+        if (!strcmp(v->key, "failed")) {
+          if (v->type != TJ_OBJ) return "outcome.failed: an object of the classes";
+          for (int q = 0; q < v->n; ++q) {
+            int kc = 0;
+            for (int z = 0; z < TF_CLS_N && !kc; ++z) kc = !strcmp(v->kids[q].key, tf__cls_names[z]);
+            if (!kc || !tf_json_is_int(&v->kids[q]) || v->kids[q].num < 0) return "outcome.failed: the classes, whole numbers";
+          }
+        } else if (!tf_json_is_int(v) || v->num < 0) {
+          return "outcome: whole numbers, 0 or more";
+        }
+      }
+    }
   }
   return NULL;
 }
 
+/* tests (steering_40.json hosts_send): adds a step's counts to a host's entry of today, as requests would */
+void tf__client_hosts_add_test(TfClient *c, const char *host, const TfJson *add) {
+  if (!c || !host_ok(host) || !tf__client_telemetry_on(c)) return;
+  tf_mutex_lock(&c->tlock);
+  char day[11];
+  day_utc(day, 0);
+  Day d;
+  day_load(c, day, &d);
+  const int k = host_entry(c, day, &d, host);
+  if (k >= 0) {
+    d.hs[k].requests += num(add, "requests");
+    d.hs[k].files += num(add, "files");
+    d.hs[k].bytes += num(add, "bytes");
+    d.hs[k].unreachable += num(add, "unreachable");
+    d.hs[k].hedged += num(add, "hedged");
+    d.hs[k].slow_switches += num(add, "slow_switches");
+    long long t[TF_CLS_N];
+    const TfJson *tb = tf_json_get(add, "ttfb_ms"), *kb = tf_json_get(add, "kbps");
+    for (int q = 0; tb && q < 9 && q < tb->n; ++q) d.hs[k].ttfb[q] += (long long)tb->kids[q].num;
+    for (int q = 0; kb && q < 10 && q < kb->n; ++q) d.hs[k].kbps[q] += (long long)kb->kids[q].num;
+    memset(t, 0, sizeof t);
+    read_arr(tf_json_get(add, "fail"), tf__cls_names, TF_CLS_N, t);
+    for (int q = 0; q < TF_CLS_N; ++q) d.hs[k].fail[q] += t[q];
+    memset(t, 0, sizeof t);
+    read_arr(tf_json_get(add, "proto"), kProto, 3, t);
+    for (int q = 0; q < 3; ++q) d.hs[k].proto[q] += t[q];
+    day_save(c, day, &d);
+  }
+  tf_mutex_unlock(&c->tlock);
+}
+void tf__client_test_config(TfClient *c, const char *json) {
+  tf_mutex_lock(&c->lock);
+  free(c->config);
+  c->config = dupstr(json);
+  c->config_exp = now_unix() + 86400;
+  c->config_gen++;
+  tf_mutex_unlock(&c->lock);
+}
 /* App-reported (SPEC 6.3), counted into today's sums as the app's fallback (4.0: app_ayahs). Validated by the
  * caller. */
 void tf__client_count_recited(TfClient *c, int surah, int ayah_from, int ayah_to) {
@@ -1918,7 +3075,7 @@ static int sess_bit(uint8_t *set, int surah, int ayah) {
  * dropped (unpaired). Each judged ayah counts toward first or repeat in its session, the install's tenure and its UTC
  * week (judged_tenure, trend; the week's counts go to the Core's journal in one call per take). A take counted
  * through a refrain tie has no sure ayah number: its outcomes count toward the surah and the totals, not toward first
- * or repeat. A range outcome's mistakes count once for the range (decided 11-14, as Apple); each rule of an incorrect
+ * or repeat. A range outcome's mistakes count once for the range (as in the Apple SDK); each rule of an incorrect
  * ayah adds 1 to that rule's checks and flags. The Apple SDK's judge(), ported. */
 static void judge(TfClient *c, Day *d, TfLearner *j, const char *day, const TfRecitedCount *r, int measured) {
   const TfRecited *a = r->app;
@@ -1981,7 +3138,8 @@ static int tie_in_one_juz(const TfRecitedCount *r) {
  * kept whatever the switches; a group switched off is not sent (day_body). */
 void tf__client_count_take_range(TfClient *c, const TfRecitedCount *r) {
   if (!c || !r || !tf__client_telemetry_on(c)) return;
-  const int n = r->source && r->surah >= 1 && r->surah <= 114 && r->first >= 1 && r->last >= r->first && r->last <= 286 ? r->last - r->first + 1 : 0;
+  /* 22.7.2 item 4 (4.1.0): a range outside the ayah table counts nothing (until 4.1.0 an ayah up to 286 counted) */
+  const int n = r->source && tf__recited_ok(r->surah, r->first, r->last) ? r->last - r->first + 1 : 0;
   tf_mutex_lock(&c->tlock);
   char day[11];
   if (r->day && strlen(r->day) == 10) snprintf(day, sizeof day, "%s", r->day);
@@ -1998,11 +3156,14 @@ void tf__client_count_take_range(TfClient *c, const TfRecitedCount *r) {
       d.surah_ayahs[r->surah] += n;
       d.rt[0]++;
       if (r->context) d.rt[1]++;
-      /* a take counted through a refrain tie: in a juz only when every copy is (tie_in_one_juz), never a repeat */
+      /* a take counted through a refrain tie: in a juz only when every copy is (tie_in_one_juz), never a repeat; 22.7: every
+       * ayah of the range once in ayah_counts, whatever the tie */
       const int tie = r->ties > 0, in_juz = !tie || tie_in_one_juz(r);
       for (int ay = r->first; ay <= r->last; ++ay) {
         if (in_juz) d.juz[tf__juz_of(r->surah, ay)]++;
         if (!tie && sess_bit(c->sess_counted, r->surah, ay)) d.repeat_ayahs++;
+        const int at = ayah_at(r->surah, ay);
+        if (at >= 0 && d.ay[at] < 4000000000u) d.ay[at]++;
       }
     } else if (n && r->source == 2) {
       d.app_ayahs += n;
@@ -2065,6 +3226,11 @@ void tf__client_session_close(TfClient *c) {
   memset(c->sess_counted, 0, sizeof c->sess_counted);
   memset(c->sess_judged, 0, sizeof c->sess_judged);
   tf_mutex_unlock(&c->tlock);
+}
+TfRecitedWait *tf__client_recited_wait(TfClient *c) { return c ? &c->rwait : NULL; }
+void tf__client_recited_lock(TfClient *c, int lock) {
+  if (lock) tf_mutex_lock(&c->rlock);
+  else tf_mutex_unlock(&c->rlock);
 }
 /* 1 when a take id is among the ids the last 8 days counted */
 int tf__client_take_counted(TfClient *c, uint64_t take_id) {
@@ -2129,7 +3295,7 @@ char *tf__client_day_body(TfClient *c) {
   return body;
 }
 
-#define TF_DELTA_S (15 * 60) /* a delta every 15 minutes while a client is open (Quran Lab, 11-09) */
+#define TF_DELTA_S (15 * 60) /* a delta every 15 minutes while a client is open */
 #define TF_CORE_TICK_S 10 /* the Core's tick: the recited journal is written at least this often (17.6) */
 static void seal(TfClient *c, int include_today);
 
@@ -2342,48 +3508,227 @@ static void finish_seal(TfClient *c, const char *sealing) {
   snprintf(rname, sizeof rname, "report-%s", sealing + 8);
   char *rp = spath(c, rname);
   int ok = rp && tf_file_exists(rp);
+  Day *d = ok ? NULL : (Day *)malloc(sizeof *d); /* on the heap: a Day is large, and seal's callers hold one */
+  if (!ok && !d) {
+    free(rp);
+    return; /* out of memory: the seal is finished later */
+  }
   if (!ok) {
-    Day d;
-    day_load_file(c, sealing, &d);
+    day_load_file(c, sealing, d);
+    api_day_first(c, day, d); /* 4.0.5 (37.3 item 7, 37.5 item 6) */
     TfLearner j;
     tf__learner_load(c, &j);
     Facts f;
     facts_for(c, &j, day, &f);
     t_facts = &f;
-    char *body = day_empty(&d) ? NULL : day_body(c, day, &d, rid);
+    hday_mark(c, day, d); /* 34.9.4 */
+    char *body = day_empty(d) ? NULL : day_body(c, day, d, rid);
+    /* 22.7.3 item 3 (4.1.0): a body over 65,536 bytes drops more of the smallest ayah counts until it fits */
+    for (int keep = TF_AYAH_KEYS; body && strlen(body) > 65536 && strstr(body, "\"ayah_counts\":") && keep > 0;) {
+      const size_t over = strlen(body) - 65536;
+      keep -= (int)(over / 8) + 1; /* a key and its count take at least 8 bytes ("1:1":1,) */
+      if (keep < 0) keep = 0;
+      free(body);
+      t_ayah_keep = keep;
+      body = day_body(c, day, d, rid);
+    }
+    t_ayah_keep = TF_AYAH_KEYS;
     t_facts = NULL;
     ok = !body || (rp && !tf_write_file(rp, body, strlen(body)));
     free(body);
   }
+  free(d);
   if (ok && rp && tf_file_exists(rp)) mark_from_report(c, rp);
   if (ok) remove_named(c, sealing);
   free(rp);
+}
+static void hosts_seal_recover(TfClient *c, const char *day);
+static void drop_day(const TfClient *c, const char *day);
+/* 37.4: the day's pending counts make an idle delta (on the heap: a Day is large, and seal's callers hold one) */
+static int day_file_idle(const TfClient *c, const char *day) {
+  Day *d = (Day *)malloc(sizeof *d);
+  if (!d) return 0;
+  day_load(c, day, d);
+  const int idle = day_idle(d);
+  free(d);
+  return idle;
+}
+/* 4.1.0 (ANALYTICS_40.md 22.7.2 item 1, 17.6): a take id stays counted for its day across the day's deltas. The pending
+ * counts a seal takes keep the ids they counted; the ids go on in a day file of their own (no count in it), which a seal
+ * leaves as it is until the day is over 8 days old (tf__client_take_counted looks back 8 days). Before 4.1.0 a seal took
+ * the ids with the counts, and a take finished again after it (the journal's recovery) counted again. */
+static int day_file_ids_only(const TfClient *c, const char *day, int *n_ids) {
+  Day *d = (Day *)malloc(sizeof *d);
+  if (!d) return 0;
+  day_load(c, day, d);
+  const int only = day_empty(d);
+  if (n_ids) *n_ids = d->n_ids;
+  free(d);
+  return only;
+}
+static void carry_ids(TfClient *c, const char *day, const char *sealing) {
+  Day *d = (Day *)malloc(sizeof *d), *k = (Day *)calloc(1, sizeof *k);
+  if (d && k) {
+    day_load_file(c, sealing, d);
+    memcpy(k->ids, d->ids, sizeof d->ids);
+    k->n_ids = d->n_ids;
+    if (k->n_ids) day_save(c, day, k);
+  }
+  free(k);
+  free(d);
+}
+/* one day's pending counts into a sealed delta (under the telemetry lock); 1 when one was sealed */
+static int seal_day(TfClient *c, const char *day, const char *today) {
+  hosts_seal_recover(c, day);
+  /* 37.4: an idle delta waits (today), or is dropped (a day that ended) */
+  if (day_file_idle(c, day)) {
+    if (strcmp(day, today)) drop_day(c, day);
+    return 0;
+  }
+  /* 4.1.0: a day file that holds only the ids it counted has nothing to send; it goes once it is over 8 days old */
+  int n_ids = 0;
+  if (day_file_ids_only(c, day, &n_ids)) {
+    char old[11];
+    day_utc(old, -8LL * 86400);
+    if (!n_ids || strcmp(day, old) < 0) drop_day(c, day);
+    return 0;
+  }
+  uint8_t r[16];
+  char rid[33], from[64], to[96];
+  tf_random_bytes(r, sizeof r);
+  tf_hex_encode(r, 16, rid);
+  snprintf(from, sizeof from, "telemetry-%s.json", day);
+  snprintf(to, sizeof to, "sealing-%s-%010lld-%s.json", day, now_unix() % 10000000000LL, rid);
+  char *pf = spath(c, from), *pt = spath(c, to);
+  int moved = pf && pt && !rename(pf, pt);
+  free(pf);
+  free(pt);
+  if (moved) {
+    carry_ids(c, day, to);
+    finish_seal(c, to);
+  }
+  return moved;
 }
 static void seal(TfClient *c, int include_today) {
   tf_mutex_lock(&c->tlock);
   char names[64][96], today[11];
   day_utc(today, 0);
+  hosts_seal_recover(c, today);
   int n = list_prefixed(c, "sealing-", names, 64);
   for (int i = 0; i < n; ++i) finish_seal(c, names[i]);
   char days[64][11];
   n = list_days(c, days, 64);
   for (int i = 0; i < n; ++i) {
     if (!include_today && !strcmp(days[i], today)) continue;
-    uint8_t r[16];
-    char rid[33], from[64], to[96];
-    tf_random_bytes(r, sizeof r);
-    tf_hex_encode(r, 16, rid);
-    snprintf(from, sizeof from, "telemetry-%s.json", days[i]);
-    snprintf(to, sizeof to, "sealing-%s-%010lld-%s.json", days[i], now_unix() % 10000000000LL, rid);
-    char *pf = spath(c, from), *pt = spath(c, to);
-    int moved = pf && pt && !rename(pf, pt);
-    free(pf);
-    free(pt);
-    if (moved) finish_seal(c, to);
+    seal_day(c, days[i], today);
   }
   c->last_seal = now_unix();
   tf_mutex_unlock(&c->tlock);
 }
+/* tests (tf40_tests per_ayah): one day sealed now, as a send point seals it; its delta's body (NULL: nothing sealed),
+ * the report file removed so nothing is sent */
+char *tf__client_test_seal(TfClient *c, const char *day) {
+  tf_mutex_lock(&c->tlock);
+  char today[11], pat[64], names[64][96];
+  day_utc(today, 0);
+  char *body = NULL;
+  if (seal_day(c, day, today)) {
+    snprintf(pat, sizeof pat, "report-%s-", day);
+    const int n = list_prefixed(c, pat, names, 64);
+    for (int i = 0; i < n; ++i) {
+      char *p = spath(c, names[i]), *t = NULL;
+      size_t tn = 0;
+      if (p && !body && !tf_read_file(p, &t, &tn)) body = t;
+      else free(t);
+      if (p) remove(p);
+      free(p);
+    }
+  }
+  tf_mutex_unlock(&c->tlock);
+  return body;
+}
+/* 4.0.5 (34.9.2, 34.9.3 item 2): the hosts-only seal is three writes: the pending counts with the seal's id (its intent),
+ * the sealed body, the pending counts without their hosts. A process that ended between them is put right here: a body
+ * written means its hosts leave the pending counts; none means they stay (never counted twice, at worst never) */
+static void hosts_seal_recover(TfClient *c, const char *day) {
+  Day *d = (Day *)malloc(sizeof *d); /* on the heap: its callers hold a Day */
+  if (!d) return;
+  day_load(c, day, d);
+  if (!d->hs_rid[0]) {
+    free(d);
+    return;
+  }
+  char pat[64];
+  snprintf(pat, sizeof pat, "report-%s-", day);
+  char names[64][96];
+  const int n = list_prefixed(c, pat, names, 64);
+  int found = 0;
+  for (int i = 0; i < n && !found; ++i) found = strstr(names[i], d->hs_rid) != NULL;
+  if (found) d->n_hs = 0;
+  d->hs_rid[0] = 0;
+  day_save(c, day, d);
+  free(d);
+}
+static int send_reports(TfClient *c);
+void tf__client_download_end(TfClient *c, int ok) {
+  if (!c || !c->key) return;
+  int sealed = 0;
+  if (tf__client_telemetry_on(c) && tf__telemetry_hosts && tf__telemetry_hosts49) {
+    seal(c, 0); /* 34.9.3 item 4: a day that ended is sealed with its last delta, and goes out with this one, oldest first */
+    tf_mutex_lock(&c->tlock);
+    char day[11];
+    day_utc(day, 0);
+    hosts_seal_recover(c, day);
+    Day *d = (Day *)malloc(sizeof *d), *hd = (Day *)calloc(1, sizeof *hd); /* on the heap: a Day is large */
+    if (d) day_load(c, day, d);
+    HostsDay h;
+    hday_load(c, day, &h);
+    /* nothing counted since the last seal: nothing sealed or sent, and the day's limit not used (34.9.2 item 4); past the
+     * day's DL_SENDS sends, the counts wait for the next ordinary send point (34.9.3 item 5) */
+    if (d && hd && d->n_hs && h.dl_sends < tf__dl_sends_max) {
+      memcpy(hd->hs, d->hs, sizeof d->hs);
+      hd->n_hs = d->n_hs;
+      uint8_t r[16];
+      char rid[33];
+      tf_random_bytes(r, sizeof r);
+      tf_hex_encode(r, 16, rid);
+      snprintf(d->hs_rid, sizeof d->hs_rid, "%s", rid);
+      day_save(c, day, d); /* the intent */
+      h.dl_sends++;
+      hday_save(c, &h);
+      hday_mark(c, day, hd);
+      char *body = day_body(c, day, hd, rid);
+      char name[96];
+      snprintf(name, sizeof name, "report-%s-%010lld-%s.json", day, now_unix() % 10000000000LL, rid);
+      char *rp = spath(c, name);
+      const int wrote = body && rp && !tf_write_file(rp, body, strlen(body));
+      free(body);
+      free(rp);
+      if (wrote) d->n_hs = 0; /* the hosts are in the body now */
+      d->hs_rid[0] = 0;
+      day_save(c, day, d);
+      sealed = wrote;
+    }
+    free(hd);
+    free(d);
+    tf_mutex_unlock(&c->tlock);
+  }
+  /* sent at once with what waits, oldest first; then a failed download's error reports (34.9.2 item 5) */
+  if (!sealed && ok) return;
+  if (tf__client_no_timer) { /* tests: no timer thread, the send on this thread */
+    if (sealed) send_reports(c);
+    if (!ok) tf__rep_send(c);
+    return;
+  }
+  /* the timer sends it (one not started yet does at its start: the launch is a send point); never the app's thread */
+  tf_mutex_lock(&c->tm);
+  c->t_send = 1;
+  c->t_force = 1;
+  if (!ok) c->t_send_after = now_unix() + 1; /* the call's error is raised (and its report made) just after this */
+  tf_cond_signal(&c->tcv);
+  tf_mutex_unlock(&c->tm);
+}
+
 /* Sends the sealed deltas, oldest first. 202 (a duplicate too) deletes; 400 and 413 drop (never retry a refused
  * body; 400 also queues the bad_request issue); 401 renews the token once (in call) and keeps; 429, 5xx, 503 and
  * the network keep it, same bytes, and end the pass. Deltas older than 7 days are deleted unsent; the kill switch
@@ -2443,6 +3788,39 @@ static int send_reports(TfClient *c) {
   return sent;
 }
 
+/* tests (API_40.md 37.7 sends): seal what is counted, and hand back the sealed deltas, oldest first, taking them off the disk */
+char *tf__client_take_reports(TfClient *c) {
+  TfBuf b;
+  tf_buf_init(&b);
+  tf_buf_puts(&b, "[");
+  if (c) {
+    if (tf__client_telemetry_on(c)) {
+      seal(c, 1);
+    } else {
+      char days[64][11];
+      const int nd = list_days(c, days, 64);
+      for (int i = 0; i < nd; ++i) drop_day(c, days[i]);
+    }
+    tf_mutex_lock(&c->send_lock);
+    static char names[256][96];
+    const int n = list_prefixed(c, "report-", names, 256);
+    for (int i = 0; i < n; ++i) {
+      char *p = spath(c, names[i]), *body = NULL;
+      size_t bn = 0;
+      if (p && !tf_read_file(p, &body, &bn)) {
+        if (b.n > 1) tf_buf_puts(&b, ",");
+        tf_buf_put(&b, body, bn);
+      }
+      free(body);
+      free(p);
+      remove_named(c, names[i]);
+    }
+    tf_mutex_unlock(&c->send_lock);
+  }
+  tf_buf_puts(&b, "]");
+  return tf_buf_take(&b);
+}
+
 int tf__client_flush(TfClient *c, int include_today) {
   tf__clear_error();
   if (!c) return tf__fail(TF_ERR_INVALID_ARGUMENT, "no client");
@@ -2495,8 +3873,16 @@ int tf__client_flush(TfClient *c, int include_today) {
 }
 
 /* ------------------------------------------------------------------ issues (no free text; deduped per day) */
+static int report_issue(TfClient *c, const char *kind, const char *code, const char *revision);
 int tf__client_report_issue(TfClient *c, const char *kind, const char *code, const char *message) {
   (void)message; /* the SDK never sends free text */
+  return report_issue(c, kind, code, NULL);
+}
+/* 4.1.0 (UPDATE_41.md 44.4): an issue with the model's `revision` (a failed trial's: the new build's version) */
+int tf__client_report_issue_rev(TfClient *c, const char *kind, const char *code, const char *revision) {
+  return report_issue(c, kind, code, revision && tf__is_model_version(revision) ? revision : NULL);
+}
+static int report_issue(TfClient *c, const char *kind, const char *code, const char *revision) {
   static const char *const kinds[] = {"engine_failed", "model_load", "checksum_mismatch", "signature_invalid", "update_failed",
                                       "fallback", "self_test_failed", "audio_input", "other"};
   if (!c || !kind || !code) return tf__fail(TF_ERR_INVALID_ARGUMENT, "kind and code are required");
@@ -2533,7 +3919,9 @@ int tf__client_report_issue(TfClient *c, const char *kind, const char *code, con
   tf_buf_json_str(&b, c->platform);
   tf_buf_printf(&b, ",\"sdk_version\":\"%s\",\"app_version\":", TF_SDK_VERSION);
   tf_buf_json_str(&b, c->app_version);
-  tf_buf_printf(&b, ",\"os_version\":\"%d\",\"device_class\":\"x86_64\",\"backend\":\"exact\",\"kind\":", os_major());
+  tf_buf_printf(&b, ",\"os_version\":\"%d\",\"device_class\":\"x86_64\",\"backend\":\"exact\"", os_major());
+  if (revision) tf_buf_printf(&b, ",\"revision\":\"%s\"", revision);
+  tf_buf_puts(&b, ",\"kind\":");
   tf_buf_json_str(&b, kind);
   tf_buf_puts(&b, ",\"code\":");
   tf_buf_json_str(&b, code);
@@ -2587,12 +3975,19 @@ static void timer_thread(void *arg) {
   tf_mutex_lock(&c->tm);
   while (!c->t_quit) {
     const long long now = now_unix(), due = c->last_seal + TF_DELTA_S;
+    if (c->t_send && now < due && now < c->t_send_after) {
+      tf_cond_wait_ms(&c->tcv, &c->tm, 250);
+      continue;
+    }
     if (c->t_send || now >= due) {
+      const int force = c->t_force;
       c->t_send = 0;
+      c->t_force = 0;
+      c->t_send_after = 0;
       tf_mutex_unlock(&c->tm);
       if (tf__client_telemetry_on(c)) {
         if (now >= due) seal(c, 1);
-        if (!c->next_try || now_unix() >= c->next_try) send_reports(c);
+        if (force || !c->next_try || now_unix() >= c->next_try) send_reports(c);
       } else {
         c->last_seal = now;
       }
@@ -2607,6 +4002,8 @@ static void timer_thread(void *arg) {
     if (now >= c->next_tick) {
       tf_mutex_unlock(&c->tm);
       tf__store_tick(c);
+      tf__recited_due(c); /* 4.1.0: a take's ayah search that waited 30 s for the app's report */
+      if (tf__store_update_due(c)) tf__client_update_kick(c); /* 4.1.0 (44.2, 44.3): the update's work, on its own thread */
       c->next_tick = now_unix() + TF_CORE_TICK_S;
       tf_mutex_lock(&c->tm);
       continue;
@@ -2628,6 +4025,7 @@ static void timer_thread(void *arg) {
   tf_mutex_unlock(&c->tm);
 }
 int tf__client_no_timer; /* tests: no timer thread (the replayed exchanges run on one thread) */
+int tf__client_test_kill; /* tests: tf__client_close as a process that ended (no send point) */
 void tf__client_timer_start(TfClient *c) {
   if (tf__client_no_timer) return;
   tf_mutex_lock(&c->tm);

@@ -1,0 +1,2 @@
+# contract section 43.8: the vectors are compared byte for byte, so no checkout may change a line ending
+* -text

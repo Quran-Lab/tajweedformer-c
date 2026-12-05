@@ -32,7 +32,7 @@ Five things, with the same names and the same order of calls as the Android, App
 
 Every options struct (`TfClientOptions`, `TfModelOptions`, `TfPrefetchOptions`, `TfSessionOptions`) may be NULL or
 zeroed: zero is the default of every field. Strings and arrays returned as `const` belong to the object they came
-from and stay valid until the next call on it, or until it is closed or destroyed. `tf_version()` is `"4.0.3"`.
+from and stay valid until the next call on it, or until it is closed or destroyed. `tf_version()` is `"4.1.0"`.
 
 ## Errors
 
@@ -228,8 +228,9 @@ held span of a long vowel from `timing_log_probs`), `qalqalah` and `gemination` 
 
 The expected units of each ayah (the same token ids as the model's vocabulary), for an app that aligns a take with
 an ayah itself. The SDK never aligns them and never compares them with a take. **SDK 4.0:** the table is encrypted
-with the model and read by the Core: the fetch downloads it and the Core installs it (refused with `session_open`
-while a take runs), and the first `tf_reference_units` needs the model's key on this install (`needs_connection`
+with the model and read by the Core: the fetch downloads it and the Core installs it (`session_open`, "not now", while
+a take runs; from 4.1.0 the download goes on then and the install is done when the take ends), and the first
+`tf_reference_units` needs the model's key on this install (`needs_connection`
 when it needs Quran Lab to continue; a later call tries again). What it gives stays valid until the Model is closed.
 
 ```c
@@ -244,6 +245,48 @@ if (reference && tf_reference_fetch(reference) == 0) {    /* downloaded and veri
 `tf_reference_is_downloaded` says whether the file is here; `tf_reference_units` before the fetch is
 `reference_missing`, and a surah or ayah that does not exist is `invalid_argument`. `TfUnits`: `n`, `ids`, `word`
 (the 0-based word of each unit), `n_words`.
+
+**From 4.1.0: the whole record of an ayah.** Beside the units, every word's flags, madd entries and legal forms, for
+an app whose own judge needs them. They come from the reference pack, Quran Lab's public file of the whole table (the
+values are quran-g2p's and the quran-tajweed-phonetics dataset's). `tf_reference_fetch` downloads it once for the
+install (about 1 MB) and keeps it beside the model folders: `tf_client_remove_models` leaves it, and a second fetch makes
+no request. `tf_model_reference` is non-NULL whenever the config names a pack for the model's tokens or one is on the
+device, and `tf_reference_units` reads the pack when the build's own table is not on the device (the values are the
+same). The SDK never aligns these records with a take and never compares them with what was heard: your judge does.
+
+```c
+TfReferenceWords words;
+if (tf_reference_words(reference, 2, 1, &words) == 0)
+  for (int w = 0; w < words.n_words; ++w) {
+    const TfReferenceWord *word = &words.words[w];
+    printf("word %d: %d units, %d madd, %d forms%s\n", word->index, word->n_units, word->n_madd, word->n_forms,
+           word->stoppable_after ? "" : " (no stop after it)");
+  }
+TfReferenceCrossAyah sides;
+tf_reference_cross_ayah(reference, 2, 1, &sides);       /* forms read in wasl across the ayah's boundaries */
+const char *const *names;
+int count;
+tf_reference_names(reference, &names, &count);           /* the wajh names, in id order */
+```
+
+- `TfReferenceWord`: `index`, `offset` (its first unit in `tf_reference_units`), `units` (no word bar; the bar after a
+  word is the unit at `offset + n_units`), `flags`, `madd`, `forms` (every legal form in the table's order, cross-ayah
+  forms last), `stoppable_after`.
+- `TfReferenceUnitFlags` per unit: `geminate`, `qalqalah_site`, and the classes `qalqalah`, `ghunna` and `tafkheem`,
+  each the index of the head of the same name.
+- `TfReferenceMadd`: `unit` (in the word's units), `madd_class` (`TF_MADD_FIXED2` 1 to `TF_MADD_CONSONANT_LENGTH` 5),
+  `kind` (`TF_MADD_KIND_FIXED` or `TF_MADD_KIND_FREE`), `allowed` and `accepted` (counts 0 to 7, ascending),
+  `canonical`, `madd_letter`.
+- `TfReferenceForm`: `ibtida`, `waqf`, `mode` (`TF_FORM_PLAIN` exactly when `waqf` is 0, else `TF_FORM_SUKUN`,
+  `TF_FORM_RAWM` or `TF_FORM_ISHMAM`), `cross_ayah`, `wajh` (a name of `tf_reference_names`, or NULL), `units`.
+- `TfReferenceCrossAyah`: `previous` (the first word's forms read on from the previous ayah) and `next` (the last
+  word's forms read on into the next). An ayah of one word has both on that word.
+- The first of the three calls reads the pack (about 9 MB, held until the Model closes); later calls are lookups.
+  Every record stays valid until the Model is closed.
+- Errors: a surah or ayah that does not exist is `invalid_argument`. When no pack is usable the call is
+  `reference_missing`, and `tf_last_error_cause` says why in `error_code`: `pack_download` (not fetched yet, stage
+  `verify`; or the download failed, stage `download` with its reason) or `pack_mismatch` (the config names no pack and
+  none is here; a pack for other tokens; bytes that did not check, reason `hash`; a table the reader refused).
 
 ### Sample clips
 
@@ -373,7 +416,9 @@ apply), `0 <= flagged <= checked <= 100000`, at most 32 rules.
 
 **SDK 4.0: the SDK counts the ayat of each take by itself** (inside the Core, from the take's own output and the
 build's index); where it could not tell, it uses what the app reported for that take; a take is never counted
-twice. No ayah number reaches the app, a log or the server: only the day's totals.
+twice. No ayah number reaches the app or a log. The server gets the day's totals and, from SDK 4.1.0, per-ayah counts
+per app and day (`ayah_counts`: how many of the day's measured takes held each ayah); no audio, no text, no user or
+device id.
 
 **The app's own judgement** (4.0; the other SDKs' `reportRecited` with an outcome; a function of its own here since
 C has no optional arguments):

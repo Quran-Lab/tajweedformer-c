@@ -306,7 +306,12 @@ static int t_lifetime(const char *nowait, const char *work) {
  *  10. An app's UI thread never waits (Windows: IsGUIThread; here the test's hook says so): B's open there while A's
  *      take runs is session_open at once; once the take ended, B opens there without a wait.
  *  11. Windows only, the real check without the hook: the console thread is no UI thread; a thread made a GUI thread
- *      (IsGUIThread(TRUE)) is, and B's open on it while A's take runs is session_open at once. */
+ *      (IsGUIThread(TRUE)) is, and B's open on it while A's take runs is session_open at once.
+ *  12. 4.1.0 (run under AddressSanitizer in CI): takes on one thread while another ends owed installs and
+ *      releases the engine between them: the engine is never closed under a Session being made or a take (before, a
+ *      release between a Session's stream and its take freed the stream it then used).
+ *  13. 4.1.0: an update's warm chunk holds no spinlock through the engine's work: another thread takes
+ *      the streams' lock while the warm runs. */
 #define OPEN_NO_MODEL (-1000) /* the step had no Model (its open failed) */
 static void open_audio(float *x, int n) {
   unsigned s = 20261122u;
@@ -337,7 +342,57 @@ static int open_take(TfModel *m, const float *x, const char **step) {
   tf_session_destroy(s);
   return rc;
 }
+/* the engine threads of the Models these cases open: 2 (TF_OPEN_THREADS overrides; 0: the engine's default, every fast
+ * core). These cases check how the folder's one open model passes between Models, not the engine's speed. With every
+ * core, the Core's engine threads, which spin while they wait, crawl on a shared CI machine whose other jobs take the
+ * cores: at a load of 20 on 8 cores no copy reached case 8 in 240 s, and every copy with 2 threads passed in 42 to 52 s
+ * (stacks of the "hung" run: the main thread in qlc_stream_finish, a different take each time, never a lock) */
+static const TfModelOptions *open_options(void) {
+  static TfModelOptions o;
+  const char *e = getenv("TF_OPEN_THREADS");
+  memset(&o, 0, sizeof o);
+  o.threads = e && *e ? atoi(e) : 2;
+  return &o;
+}
 static int open_ui_thread(void) { return 1; } /* tf__ui_thread_hook: every thread is a UI thread */
+/* case 12: short takes in a row on their own thread */
+typedef struct {
+  TfModel *m;
+  const float *x;
+  int rounds, ok, done;
+} OpenRounds;
+static void open_rounds(void *arg) {
+  OpenRounds *t = (OpenRounds *)arg;
+  for (int i = 0; i < t->rounds; ++i) {
+    TfSession *s = tf_session_create(t->m, NULL);
+    int rc = s ? open_push(s, t->x, 4000) : -1;
+    if (s && !rc) rc = open_finish(s);
+    if (s) tf_session_destroy(s);
+    t->ok += s && !rc;
+  }
+  __atomic_store_n(&t->done, 1, __ATOMIC_SEQ_CST);
+}
+/* case 13: inside the trial's warm chunk, another thread takes the host's lock and the streams' lock within a second */
+static int g_warm_free;
+static volatile int g_warm_got;
+static TfModel *g_warm_m;
+static void open_warm_lock(void *arg) {
+  (void)arg;
+  tf__pm_lock(tf__model_pm(g_warm_m));
+  tf__pm_unlock(tf__model_pm(g_warm_m));
+  (void)tf__model_stream_gen(g_warm_m);
+  __atomic_store_n(&g_warm_got, 1, __ATOMIC_SEQ_CST);
+}
+static TfThread g_warm_th;
+static int g_warm_started;
+static void open_warm_hook(int stage) {
+  if (stage != TF_TRIAL_WARM) return;
+  g_warm_got = 0;
+  g_warm_started = !tf_thread_start(&g_warm_th, open_warm_lock, NULL);
+  for (int i = 0; g_warm_started && i < 100 && !__atomic_load_n(&g_warm_got, __ATOMIC_SEQ_CST); ++i) tf__sleep_ms(10);
+  g_warm_free = __atomic_load_n(&g_warm_got, __ATOMIC_SEQ_CST);
+  /* joined after the warm: a thread still spinning then ends once the warm lets the lock go */
+}
 #ifdef _WIN32
 /* case 11: B's open on a thread made a GUI thread (user32 loaded for it and left loaded: a GUI thread uses it) */
 typedef struct {
@@ -354,7 +409,7 @@ static void open_gui(void *arg) {
   if (f) f(TRUE); /* converts this thread to a GUI thread */
   g->ui = tf__ui_thread();
   const double t0 = tf__now_s();
-  g->mb = g->b ? tf_client_model(g->b, NULL) : NULL;
+  g->mb = g->b ? tf_client_model(g->b, open_options()) : NULL;
   g->dt = tf__now_s() - t0;
   g->rc = g->mb ? 0 : tf_last_error_code();
 }
@@ -364,7 +419,7 @@ static const char *open_rc(int rc) { return rc == OPEN_NO_MODEL ? "no Model" : r
 static TfModel *open_a(const char *w, const float *x, TfClient **b) {
   fake_reset(LEASE_OK);
   TfClient *a = flow_client(w);
-  TfModel *ma = a ? tf_client_model(a, NULL) : NULL;
+  TfModel *ma = a ? tf_client_model(a, open_options()) : NULL;
   const char *step = "";
   const int rc = ma ? open_take(ma, x, &step) : tf_last_error_code();
   CHECK(ma && !rc, "open: Client A's Model opens and a take runs (%s at %s: %s)", open_rc(rc), ma ? step : "open", rc ? tf_last_error() : "");
@@ -416,7 +471,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     TfClient *b = NULL;
     TfModel *ma = open_a(w, x, &b);
     const double t0 = tf__now_s();
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     const int orc = mb ? 0 : tf_last_error_code();
     const int f0 = tf__model_frees; /* after B's open (a failed open frees its own) */
     CHECK(mb != NULL, "open 6: Client B on the same folder opens a Model while A's Model is held after A's destroy (%s in %.2f s%s%s)",
@@ -451,7 +506,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     TfThread th;
     const int started = sa && !tf_thread_start(&th, open_end, &e);
     const double t0 = tf__now_s();
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     const double dt = tf__now_s() - t0;
     const int orc = mb ? 0 : tf_last_error_code();
     if (started) tf_thread_join(th);
@@ -474,7 +529,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     TfSession *sa = ma ? tf_session_create(ma, NULL) : NULL;
     const int pushed = sa ? open_push(sa, x, 8000) : OPEN_NO_MODEL;
     const double t0 = tf__now_s();
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     const double dt = tf__now_s() - t0;
     const int orc = mb ? 0 : tf_last_error_code();
     CHECK(sa && !pushed && !mb && orc == TF_ERR_SESSION_OPEN && dt > 0.9 && dt < 10,
@@ -484,7 +539,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     CHECK(sa && !rc, "open 7b: A's take goes on and ends normally (%s)", open_rc(rc));
     if (sa) tf_session_destroy(sa);
     if (mb) tf_model_close(mb);
-    mb = b ? tf_client_model(b, NULL) : NULL;
+    mb = b ? tf_client_model(b, open_options()) : NULL;
     CHECK(mb != NULL, "open 7b: once A's take ended, B opens (%s)", mb ? "ok" : open_rc(tf_last_error_code()));
     rc = mb ? open_take(mb, x, &step) : OPEN_NO_MODEL;
     CHECK(mb && !rc, "open 7b: a take on B's Model works (%s at %s)", open_rc(rc), step);
@@ -499,7 +554,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     snprintf(w, sizeof w, "%s/open8", work);
     TfClient *b = NULL;
     TfModel *ma = open_a(w, x, &b);
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     CHECK(mb != NULL, "open 8: B opens (%s)", mb ? "ok" : open_rc(tf_last_error_code()));
     OpenTurns ta = {ma, x, 6, 0, 0, 0, 0}, tb = {mb, x, 6, 0, 0, 0, 0};
     TfThread th;
@@ -525,7 +580,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     snprintf(w, sizeof w, "%s/open9", work);
     TfClient *b = NULL;
     TfModel *ma = open_a(w, x, &b);
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     int rc = ma && mb ? open_take(ma, x, &step) : OPEN_NO_MODEL;
     CHECK(mb && !rc, "open 9: B opens, then A's Model runs a take (%s at %s)", open_rc(rc), mb ? step : "open");
     TfReference *ref = mb ? tf_model_reference(mb) : NULL;
@@ -557,7 +612,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     const int pushed = sa ? open_push(sa, x, 8000) : OPEN_NO_MODEL;
     tf__ui_thread_hook = open_ui_thread;
     double t0 = tf__now_s();
-    TfModel *mb = b ? tf_client_model(b, NULL) : NULL;
+    TfModel *mb = b ? tf_client_model(b, open_options()) : NULL;
     double dt = tf__now_s() - t0;
     const int orc = mb ? 0 : tf_last_error_code();
     CHECK(sa && !pushed && !mb && orc == TF_ERR_SESSION_OPEN && dt < 1.0,
@@ -568,7 +623,7 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     if (sa) tf_session_destroy(sa);
     if (mb) tf_model_close(mb);
     t0 = tf__now_s();
-    mb = b ? tf_client_model(b, NULL) : NULL;
+    mb = b ? tf_client_model(b, open_options()) : NULL;
     dt = tf__now_s() - t0;
     tf__ui_thread_hook = NULL;
     CHECK(mb != NULL, "open 10: on a UI thread, once A's take ended, B opens (%s in %.2f s)", mb ? "ok" : open_rc(tf_last_error_code()), dt);
@@ -602,6 +657,51 @@ static int t_lifetime_open(const char *fixture, const char *work) {
     if (b) tf_client_destroy(b);
   }
 #endif
+  /* 12: takes against owed installs and releases */
+  {
+    snprintf(w, sizeof w, "%s/open12", work);
+    fake_reset(LEASE_OK);
+    TfClient *c = flow_client(w);
+    TfModel *m = c ? tf_client_model(c, open_options()) : NULL;
+    OpenRounds t = {m, x, getenv("TF_OPEN_ROUNDS") ? 10 * atoi(getenv("TF_OPEN_ROUNDS")) : 20, 0, 0};
+    TfThread th;
+    const int started = m && !tf_thread_start(&th, open_rounds, &t);
+    int releases = 0;
+    for (int i = 0; started && !__atomic_load_n(&t.done, __ATOMIC_SEQ_CST) && i < 100000; ++i) {
+      tf__model_owe_install(m, 1);
+      tf__model_owe_install_wait_test(m);
+      tf__model_installs_owed(m);
+      releases += tf__model_engine_release(m) == 0;
+      tf__sleep_ms(1);
+    }
+    if (started) tf_thread_join(th);
+    tf__model_owe_install(m, 0);
+    CHECK(started && t.ok == t.rounds, "open 12: %d of %d takes run while owed installs and %d releases came between them", t.ok, t.rounds, releases);
+    if (m) tf_model_close(m);
+    if (c) tf_client_destroy(c);
+  }
+  /* 13 (UPDATE_41.md 44.3 item 6): the trial's warm chunk on a real engine: one chunk of silence through a stream of its own,
+   * its heads read, no ayah search, and neither the host's lock nor the streams' lock held while it runs */
+  {
+    snprintf(w, sizeof w, "%s/open13", work);
+    fake_reset(LEASE_OK);
+    TfClient *c = flow_client(w);
+    TfModel *m = c ? tf_client_model(c, open_options()) : NULL;
+    qlc_model *zm = m ? tf__model_engine_test(m) : NULL;
+    g_warm_free = -1;
+    g_warm_m = m;
+    tf__trial_test_hook = open_warm_hook;
+    g_warm_started = 0;
+    const int f0 = tf__recited_finishes;
+    const int rc = zm ? tf__trial_warm(zm) : -1;
+    tf__trial_test_hook = NULL;
+    if (g_warm_started) tf_thread_join(g_warm_th);
+    CHECK(zm && rc == 0 && g_warm_free == 1 && tf__recited_finishes == f0,
+          "open 13: the trial's warm chunk runs on the engine (%s), no search (%d), the host's and the streams' locks free during it (%d)", open_rc(rc),
+          tf__recited_finishes - f0, g_warm_free);
+    if (m) tf_model_close(m);
+    if (c) tf_client_destroy(c);
+  }
   tf__open_wait_s = 3;
   free(x);
   tf_json_free(fx);

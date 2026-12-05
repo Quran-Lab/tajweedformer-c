@@ -140,7 +140,32 @@ struct TfEndpoints {
     double until;
   } slow[3];   /* 4.0.2 (28.11 item 4): events, issues, uploads after a 429 */
   char *holds; /* 28.11 item 3: where the holds and rows are kept across restarts (<storage>/holds.json), or NULL */
+  /* 4.0.5 (plan A2): the api role's kept connections, shared by every request of the Client, and the request that opens
+   * the first of them while the Client starts (tf__ep_preconnect) */
+  TfHttpPool *pool;
+  struct Pre *pre;
+  TfClient *api_client; /* 4.0.5 (API_40.md 37): the Client the api requests are counted for */
 };
+/* 4.0.5: the request that opens the connection at the start, and the pool it shares with the endpoint set: each holds it,
+ * and the last to let go frees it, so the Client's end never waits for that request (it is cancelled, and ends when its
+ * transport lets it) */
+typedef struct Pre {
+  TfMutex lock;
+  int refs;
+  TfHttpPool *pool;
+  volatile int cancel;
+  char url[600];
+  TfThread th;
+} Pre;
+static void pre_release(Pre *p) {
+  tf_mutex_lock(&p->lock);
+  const int left = --p->refs;
+  tf_mutex_unlock(&p->lock);
+  if (left) return;
+  tf__http_pool_free(p->pool);
+  tf_mutex_destroy(&p->lock);
+  free(p);
+}
 
 /* a test's override URL: scheme://authority[/path]; its authority is the role's one host name */
 static void set_fixed(TfEndpoints *e, int role, const char *url) {
@@ -167,10 +192,17 @@ TfEndpoints *tf__ep_new(const char *api_url, const char *cdn_url) {
   for (int role = 0; role < 2; ++role) e->r[role].n = built_list(role, e->r[role].host);
   if (api_url && *api_url) set_fixed(e, TF_EP_API, api_url);
   if (cdn_url && *cdn_url) set_fixed(e, TF_EP_MODELS, cdn_url);
+  e->pool = tf__http_pool_new(); /* NULL (out of memory): each request opens its own connection, as before 4.0.5 */
   return e;
 }
 void tf__ep_free(TfEndpoints *e) {
   if (!e) return;
+  if (e->pre) {
+    tf__http_cancel(&e->pre->cancel); /* the Client ends: its opening request, if still going, ends now, unwaited */
+    pre_release(e->pre);
+  } else {
+    tf__http_pool_free(e->pool);
+  }
   free(e->holds);
   tf_mutex_destroy(&e->lock);
   free(e);
@@ -289,6 +321,58 @@ char *tf__ep_diag_json(TfEndpoints *e) {
   tf_mutex_unlock(&e->lock);
   tf_buf_puts(&b, "}");
   return tf_buf_take(&b);
+}
+
+/* ------------------------------------------------------------------ 4.0.5 (plan A2): the connection opened at the start */
+/* 1: a Client opens the API's connection while it starts (tests set 0: their stand-ins count every request) */
+int tf__ep_preconnect_on = 1;
+static void pre_main(void *arg) {
+  Pre *p = (Pre *)arg;
+  TfHttpRequest q;
+  memset(&q, 0, sizeof q);
+  q.method = "GET";
+  q.url = p->url;
+  q.timeout_s = 10;
+  q.head_ms = TF_EP_HEAD_MS;
+  q.cancel = &p->cancel;
+  q.pool = p->pool;
+  TfHttpResponse r;
+  /* through tf_http, so a test's transport sees it like any request (on its own thread: its answer is nobody's) */
+  if (!p->cancel && !tf_http(&q, &r)) tf_http_response_free(&r);
+  pre_release(p);
+}
+void tf__ep_preconnect(TfEndpoints *e) {
+  if (!e || !e->pool || e->pre || !tf__ep_preconnect_on) return;
+  Pre *p = (Pre *)calloc(1, sizeof *p);
+  if (!p) return;
+  tf_mutex_init(&p->lock);
+  p->pool = e->pool;
+  p->refs = 2; /* the endpoint set's and the request's */
+  TfEpOrder o;
+  tf__ep_order(e, TF_EP_API, NULL, &o);
+  char origin[320];
+  tf__ep_origin(e, TF_EP_API, o.host[0], origin, sizeof origin);
+  snprintf(p->url, sizeof p->url, "%s/v1/health", origin);
+  e->pre = p;
+  if (tf_thread_start(&p->th, pre_main, p)) {
+    p->refs = 1; /* no thread: the endpoint set alone holds the pool */
+    return;
+  }
+#ifdef _WIN32
+  CloseHandle(p->th); /* never joined: the request ends on its own and lets go of the pool */
+#else
+  pthread_detach(p->th);
+#endif
+}
+
+void tf__ep_set_api_client(TfEndpoints *e, TfClient *c) {
+  if (e) e->api_client = c;
+}
+int tf__ep_api_class(int epcls, int rc, const TfHttpResponse *r) {
+  if (epcls == TF_EP_TAKEN) return -1;                                       /* a 304 to a conditional config included */
+  if (!rc && r->status >= 200 && r->status < 300) return TF_CLS_BAD_BODY;   /* a 2xx the route does not take */
+  if (!rc && r->status == 304) return TF_CLS_HTTP_3XX;
+  return tf__http_class(rc, r);
 }
 
 /* ------------------------------------------------------------------ 28.3 one answer, one request */
@@ -540,6 +624,9 @@ int tf__ep_http(TfEndpoints *e, const TfEpReq *er, TfHttpRequest *q, TfHttpRespo
   TfEpOrder ord;
   tf__ep_order(e, er->role, er->first, &ord);
   const int timeout0 = q->timeout_s;
+  /* 4.0.5 (plan A2): an API request goes on the Client's kept connections */
+  TfHttpPool *const pool0 = q->pool;
+  if (er->role == TF_EP_API && !q->conn && !q->pool) q->pool = e->pool;
   if (q->head_ms <= 0) q->head_ms = TF_EP_HEAD_MS; /* 28.3 item 6: 10 s to the answer's headers on each host */
   TfErrSave *before = tf__error_save(), *first_err = NULL;
   TfHttpState first_state;
@@ -550,6 +637,10 @@ int tf__ep_http(TfEndpoints *e, const TfEpReq *er, TfHttpRequest *q, TfHttpRespo
    * ended on (a host a Retry-After holds, 28.11, is not asked) */
   int rc_first = -1, max_ra = 0, rc = -1, first_asked = 0, n_asked = 0, by_asked = 0;
   char url[4096], origin[320];
+  /* 4.0.5 (API_40.md 37.3): the request's route, and a move owed to the next host asked (the host left, the class) */
+  const int api_route = er->role == TF_EP_API && e->api_client ? tf__api_route(q->method ? q->method : "GET", er->path) : -1;
+  char move_from[TF_EP_HOST] = "";
+  int move_why = -1;
   for (int i = 0; i < ord.n; ++i) {
     if (i > 0 && q->cancel && *q->cancel) break; /* the call is being abandoned: no other host */
     if (er->deadline > 0) {
@@ -566,15 +657,17 @@ int tf__ep_http(TfEndpoints *e, const TfEpReq *er, TfHttpRequest *q, TfHttpRespo
      * request ends as that 429 (no other host is asked), after a 503 the next host is */
     int slow = 0, asked = 0;
     char err[33];
-    double t_sent = 0, t_end = 0;
+    double t_sent = 0, t_end = 0, t_api = 0;
     const long long left = tf__ep_gate(e, er->role, er->path, ord.host[i], &slow, err);
     if (left > 0) {
       tf__ep_gated(&ri, slow ? 429 : 503, left, err);
       rc = 0;
     } else {
       t_sent = tf__dl_now();
+      t_api = tf__now_s();
       rc = tf_http(q, &ri);
       t_end = tf__dl_now();
+      t_api = tf__now_s() - t_api;
       asked = 1;
       n_asked++;
       first_asked |= i == 0;
@@ -582,14 +675,35 @@ int tf__ep_http(TfEndpoints *e, const TfEpReq *er, TfHttpRequest *q, TfHttpRespo
     }
     q->timeout_s = timeout0;
     const int cls = tf__ep_class(er, rc, &ri);
+    /* 4.0.5 (API_40.md 37.3): an api request in its Client's counts, when it ends (a host a Retry-After holds sends
+     * nothing and counts nothing): its class read on the api role (a 304 to a conditional config and every answer the
+     * route takes: none; a 2xx the route does not take: bad_body; any other 304: http_3xx), its time when its answer was
+     * read whole (not a redirect), its connection and HTTP version; a move on the host it left, when the next host is
+     * asked */
+    if (asked && api_route >= 0) {
+      const int fc = tf__ep_api_class(cls, rc, &ri);
+      const int whole = !rc && ri.status > 0 && fc != TF_CLS_HTTP_3XX;
+      if (move_from[0]) tf__client_count_api_move(e->api_client, move_from, api_route, ord.host[i], move_why);
+      move_from[0] = 0;
+      tf__client_count_api(e->api_client, ord.host[i], api_route, fc, whole ? (ri.total_ms >= 0 ? ri.total_ms : t_api * 1000.0) : -1.0,
+                           ri.status > 0 ? ri.conn_new : -1, ri.connect_ms, tf__http_proto(&ri));
+      if (cls == TF_EP_UNREACHABLE && fc >= 0) {
+        snprintf(move_from, sizeof move_from, "%s", ord.host[i]);
+        move_why = fc;
+      }
+    }
     /* 4.0.2 (STEERING_40.md 34.6, contracts 0d9f5d7 and ec46782): a model request in its Client's per-host counts; the
      * manifest taken is one of `files` on its host (a small body: its status and body together); unreachable as 28.3
      * item 3 reads it, never a cancel */
     if (asked && er->hosts_client && er->role == TF_EP_MODELS) {
       const int status_came = !rc || tf__http_failure(NULL, NULL) == TF__FAIL_ANSWER;
       const int cancelled = rc && (tf__http_failure(NULL, NULL) == TF__FAIL_CANCELLED || (q->cancel && *q->cancel));
+      int hcls = cancelled ? -1 : tf__http_class(rc, &ri);
+      if (!rc && ri.status >= 200 && ri.status < 300 && cls == TF_EP_UNREACHABLE) hcls = TF_CLS_BAD_BODY; /* not the answer asked for */
+      if (cls == TF_EP_UNREACHABLE && !cancelled && i + 1 < ord.n && !(q->cancel && *q->cancel)) /* 34.9.7: on to the next host */
+        tf__client_count_move(er->hosts_client, ord.host[i], ord.host[i + 1], hcls >= 0 ? hcls : TF_CLS_NO_ANSWER);
       tf__client_count_host(er->hosts_client, ord.host[i], cls == TF_EP_UNREACHABLE && !cancelled, status_came ? (t_end - t_sent) * 1000.0 : -1.0,
-                            rc ? 0 : (long long)ri.body_n, 0, cls == TF_EP_TAKEN);
+                            rc ? 0 : (long long)ri.body_n, 0, cls == TF_EP_TAKEN, hcls, status_came ? tf__http_proto(&ri) : 0);
     }
     o.asked = i + 1;
     if (cls != TF_EP_UNREACHABLE) {
@@ -643,6 +757,7 @@ int tf__ep_http(TfEndpoints *e, const TfEpReq *er, TfHttpRequest *q, TfHttpRespo
   free(before);
   free(first_err);
   tf__ep_note(er->role, o.fallback);
+  q->pool = pool0;
   if (out) *out = o;
   return rc;
 }

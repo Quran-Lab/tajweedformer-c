@@ -65,7 +65,7 @@ Copy the setup prompt from [sdk.quranlab.ai](https://sdk.quranlab.ai) and paste 
   V4.1 on is published only encrypted, for SDK 4.0 and later.
 - **Coming from 3.x:** [docs/migrating-to-4.md](docs/migrating-to-4.md) says what changes. SDK 3.x stops receiving the
   V4 model on 15 January 2027, 00:00 UTC.
-- **Status:** 4.0.3 (2026-11-22). 4.0.0 was built and tested on Windows x86-64 (MinGW-w64 GCC 13): the 35
+- **Status:** 4.1.0 (not released). 4.0.0 was built and tested on Windows x86-64 (MinGW-w64 GCC 13): the 35
   conformance clips through the whole 4.0 path (download, install, the model key, the Core) give outputs byte-identical to the 3.1.3 C SDK's; the
   contract's 4.0 vectors (lease, clock, container, attest proof) and a stand-in server's flow pass. Linux x86-64:
   built and tested on every change (GCC, the full `ctest` against the Core's test release for `linux-x64`); the
@@ -79,10 +79,10 @@ hands out its weights or keys. The SDKs around it are open source.
 
 | Repository | What it is | Platforms | Install |
 | - | - | - | - |
-| [tajweedformer-android](https://github.com/Quran-Lab/tajweedformer-android) | Kotlin SDK (AAR), the exact CPU engine on every phone | Android 8.0+ on arm64-v8a and armeabi-v7a | Maven Central `ai.quranlab:tajweedformer:4.0.2` |
-| [tajweedformer-apple](https://github.com/Quran-Lab/tajweedformer-apple) | Swift SDK: Neural Engine (CoreML) with the exact CPU engine as fallback | iOS 15+, macOS 12+, Apple silicon | SwiftPM, `from: "4.0.3"`, product `TajweedFormer` |
+| [tajweedformer-android](https://github.com/Quran-Lab/tajweedformer-android) | Kotlin SDK (AAR), the exact CPU engine on every phone | Android 8.0+ on arm64-v8a and armeabi-v7a | Maven Central `ai.quranlab:tajweedformer:4.0.5` |
+| [tajweedformer-apple](https://github.com/Quran-Lab/tajweedformer-apple) | Swift SDK: Neural Engine (CoreML) with the exact CPU engine as fallback | iOS 15+, macOS 12+, Apple silicon | SwiftPM, `from: "4.0.5"`, product `TajweedFormer` |
 | [tajweedformer-web](https://github.com/Quran-Lab/tajweedformer-web) | Web SDK: a hosted loader, and the engine in Quran Lab's frame on your page | Browsers, and Node for desktop apps | `<script src="https://web.quranlab.ai/4/loader.js">`, or `npm install @quran-lab/tajweedformer` |
-| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.0.3 |
+| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.1.0 |
 | [tajweedformer-flutter](https://github.com/Quran-Lab/tajweedformer-flutter) | Flutter plugin over the Android and Apple SDKs | Android and iOS | pub.dev, `flutter pub add quranlab_tajweedformer` |
 
 The model is Quran-Lab/tajweedformer-v4 (`sdk/v4.0`), encrypted end to end, hosted by Quran Lab and served by
@@ -94,8 +94,8 @@ revision your learners get, and see the problems your app's learners hit.
 
 The library builds from this repository's tag inside your project, over the Quran Lab Core, which is not built from
 source: download the Core's binary for your target from the release's folder,
-`https://cdn.quranlab.ai/sdk/native/4.0.3/` (`qlcore-4.0.3-windows-x64.zip` with `qlcore.dll` and
-`libwinpthread-1.dll`, or `qlcore-4.0.3-linux-x64.tar.gz` with `qlcore.so`; `SHA256SUMS` beside them), and unpack
+`https://cdn.quranlab.ai/sdk/native/4.1.0/` (`qlcore-4.1.0-windows-x64.zip` with `qlcore.dll` and
+`libwinpthread-1.dll`, or `qlcore-4.1.0-linux-x64.tar.gz` with `qlcore.so`; `SHA256SUMS` beside them), and unpack
 it into a folder of your project, here `qlcore/`. `CMakeLists.txt`:
 
 ```cmake
@@ -106,7 +106,7 @@ include(FetchContent)
 set(QLCORE_DIR "${CMAKE_SOURCE_DIR}/qlcore" CACHE PATH "the Core's binary for this target")
 FetchContent_Declare(tajweedformer
   GIT_REPOSITORY https://github.com/Quran-Lab/tajweedformer-c.git
-  GIT_TAG        4.0.3)
+  GIT_TAG        4.1.0)
 FetchContent_MakeAvailable(tajweedformer)
 
 add_executable(quickstart quickstart.c)
@@ -266,7 +266,7 @@ where it says `...`. The output is plain ASCII: the units' letters are `\u` esca
 The last line holds the totals:
 
 ```json
-{"total":{"files":6,"evaluated":6,"failed":0,"with_reference":6,"audio_s":27.507,"processing_s":7.804,"rtf":0.2837,"units":{"ref":138,"hyp":143,"sub":3,"del":0,"ins":5,"rate":0.057971},"words":{"ref":25,"wrong":2,"rate":0.080000},"sdk":"4.0.3","model":"4.1.0","context":"c16_l64","threads":2}}
+{"total":{"files":6,"evaluated":6,"failed":0,"with_reference":6,"audio_s":27.507,"processing_s":7.804,"rtf":0.2837,"units":{"ref":138,"hyp":143,"sub":3,"del":0,"ins":5,"rate":0.057971},"words":{"ref":25,"wrong":2,"rate":0.080000},"sdk":"4.1.0","model":"4.1.0","context":"c16_l64","threads":2}}
 ```
 
 `transcript` is what the public API gives: the decoded text, each unit with its id, time and confidence, and the
@@ -342,7 +342,11 @@ folder holds ciphertext bound to this install, and the key that opens it never e
 ## What the SDK gives
 
 - **Chunks.** While audio comes in, `on_chunk` gets each chunk as it is ready: its Heads, whether it holds
-  speech, and the decoded layer of the take so far.
+  speech, and the decoded layer of the take so far. No chunk is ever dropped here: `on_chunk` is called on the thread
+  that pushes the audio, for each chunk in turn, before the push returns, so a slow callback slows the push and loses
+  nothing. `index` counts the take's chunks from 0 with no gap, and the diagnose report's `dropped_chunks` is always 0.
+  (The SDKs that hand chunks over through a bounded queue, Apple, Android and web, drop the oldest when an app reads
+  late, and a gap in `index` shows it as it happens.)
 - **Heads.** The raw output of the network, per chunk and for the whole take (`tf_session_heads`): the final CTC
   log-probs, two intermediate CTC heads, the identity and timing heads, and the attribute heads (gemination,
   tafkheem, ghunna, qalqalah, face, boundary, confidence). `TfSessionOptions.heads` selects them; a head not asked
@@ -366,7 +370,8 @@ folder holds ciphertext bound to this install, and the key that opens it never e
   measured on the heads, read-only, never applied by the SDK (as in 3.x).
 - **The reference data** (`tf_model_reference`): the table of expected units is encrypted with the model and read by
   the Core. `tf_reference_fetch` downloads it when the app asks and the Core installs it (with the Model's engine
-  closed for the moment: it is refused while a take runs); `tf_reference_units` asks the Core, which reads the table at
+  closed for the moment). While a take runs it says `TF_ERR_SESSION_OPEN`, "not now": from 4.1.0 the download goes on
+  then and the install is done when the take ends (never a failed download); `tf_reference_units` asks the Core, which reads the table at
   the first ask (that ask needs the model's key on this install, as a take does). The units and words are 3.x's: the conformance run
   holds every ayah of the Quran to the plaintext table (`test/reference_fnv.py`).
 
@@ -389,6 +394,17 @@ folder holds ciphertext bound to this install, and the key that opens it never e
   holds the keys, the state of this install's model key (`lease`, `leaseExpires`, `leaseClass`, `refreshAfter`,
   `graceUntil`), and the Core's release. From 4.0.1 it also names the servers in use (`"endpoints"`).
 - **Backup servers (4.0.1).** If Quran Lab's main servers can't be reached, the SDK uses backup servers automatically.
+- **Faster calls and downloads (4.0.5).** The Client opens its connection to Quran Lab's API while it starts and
+  keeps it for every call (HTTP/2 where the system has it), so a call no longer pays a name lookup, TCP and TLS each
+  time. A model file whose server is slow gets its second half from a second server at once, and a model request with
+  no answer after 1.5 s also goes to the next server. Every file is still held to its signed size and SHA-256, whatever
+  server sent its bytes.
+- **A download goes on after the process ends (4.0.5).** A model download the app asked for (`tf_client_model`,
+  `tf_client_prefetch`) that did not finish (the process ended, the network went, the call was cancelled, the Client
+  was destroyed) goes on at the next `tf_client_create`, on a thread of the Client, with no call of the app: from the
+  bytes already on disk, with the signed manifest kept beside them. A `tf_client_model` or `tf_client_prefetch` made
+  meanwhile waits for it and then finds the files in place. Only `tf_client_remove_models`, or a refusal that stops the
+  model, ends it; a first install still starts at the app's first call.
 
 ## Recitation sharing
 
@@ -460,8 +476,11 @@ detector finds which ayat of which surah the take recited, from the take's own u
 day's totals `ayahs` and `surah_ayahs` grow by them. The take's units are journaled by the Core while it runs (every
 10 seconds and at its end), so a take killed half way is still counted, once, on the day it began. Where the
 detector could not tell, the app's `tf_session_report_recited` (or `_outcome`) for that take is used and sent as
-`app_ayahs` and `app_surah_ayahs`; a take is never counted twice. No ayah number reaches the app, a log or the
-server. `flags.recited: false` turns the detector off; `flags.recited_twins: false` its cross-surah rule.
+`app_ayahs` and `app_surah_ayahs`; a take is never counted twice. No ayah number reaches the app or a log. From SDK
+4.1.0 per-ayah counts per app and day are sent too (`ayah_counts`: how many of the day's measured takes held each ayah,
+at most 2,000 ayahs a delta, `ayah_counts_dropped` how many were left out); no audio, no text, no user or device id,
+and never for the app's own reports. `flags.recited: false` turns the detector off; `flags.recited_twins: false` its
+cross-surah rule.
 
 **More automatic analytics (17.8, 17.9), the same as the Apple SDK's.** Measured ayahs per juz (`juz_ayahs`) and
 those recited again in the same session (`repeat_ayahs`); seconds of speech by the learner's local hour

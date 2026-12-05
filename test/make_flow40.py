@@ -7,7 +7,7 @@ root of release 4.0.0-c1, the test signing key); no Quran Lab server trusts any 
 network. Writes <out>/flow.json:
 
   build, manifest (its exact bytes), files {path: container or plain file, hex} (vector build only),
-  config_body / config_sig / config_kid (a signed config naming the build and its key id, as qlab-api's sdk4-server
+  config_body / config_sig / config_kid (a signed config naming the build and its key id, as the API server
   signs one for SDK 4.0: recommended.key_id, no base), config_off_body / config_off_sig (the same with every analytics
   group switched off, flags.metrics), config_nokid_* (the build without a key id), config_badkid_* (another key id),
   cert (the install certificate of the test install key), install_pkcs8 (that key, base64url), lease {lease, iat,
@@ -21,6 +21,15 @@ network. Writes <out>/flow.json:
   plain_marker (hex of 32 plaintext bytes of the weights: the tests search every file of the SDK's folder for them),
   plain_markers (--testbuild: {path: hex of 32 plaintext bytes} of each encrypted model file, from the test build's
   plain folder; `eval` searches its whole work folder for them).
+  With --contexts, the reference packs of contract section 43 (4.1.0, tf40_tests reference): ref_packs (the served bytes,
+  hex, by the SHA-256 in their path) made from test/data/sdk_4.0.0/reference_vectors/table.zfx, and signed configs naming
+  them: ref_config (the table as it is), ref_config2 (another table: the source hash changed), ref_config_gzsha, _sha,
+  _size (one value that does not check), ref_config_tokens (other tokens), ref_config_hdr (a table whose header names
+  other tokens), ref_config_magic (a table the reader refuses), ref_config_warsh (a `reference` that names no pack) and
+  ref_config_other.
+  With --contexts, an update of that build (4.1.0, tf40_tests update): b2_build, b2_manifest, b2_files, b2_config_body /
+  b2_config_sig (the same config naming it), b2_lease (its lease for the same install). Its own version and key id, as a
+  production update has (so the Core holding its lease refuses the first build with QLC_D_LEASE_KEY_ID).
 
 Two builds:
   - default: the contract's synthetic vector build (protected40.py manifest_files: the manifest_40.json build, small
@@ -36,6 +45,7 @@ build is a random label for the same reason).
 """
 import argparse
 import base64
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -59,11 +69,12 @@ TJ3 = ["<blk>", "|"] + [bytes.fromhex(h).decode() for h in (
 TJ3_SHA256 = "66fe6eb81b15506270f9e3c6efb0724cda757cd54326f26ca4bcd6be4f3b2aa4"
 
 
-def context_files(p40, contexts):
+def context_files(p40, contexts, key_id=None, version=None):
     """--contexts: the vector build of protected40.py manifest_files (the same shared files, sealed the same way), with
     the tj3 vocabulary and each context's own engine files (graph, graph data, frames). No model data: the engine of
-    each context is refused when the Core opens it."""
-    bk = p40.build_key(p40.MODEL_ROOT, p40.KEY_ID, p40.MODEL_ID, p40.VERSION)
+    each context is refused when the Core opens it. key_id and version: another build's (an update), else the vectors'."""
+    key_id = key_id or p40.KEY_ID
+    bk = p40.build_key(p40.MODEL_ROOT, key_id, p40.MODEL_ID, version or p40.VERSION)
     tokens = "".join(f"{n} {i}\n" for i, n in enumerate(TJ3)).encode()
     assert len(tokens) == 224 and hashlib.sha256(tokens).hexdigest() == TJ3_SHA256
     cal = json.dumps({"format": "quranlab.tajweed-calibration/1", "model_id": p40.MODEL_ID, "tokens_sha256": TJ3_SHA256,
@@ -93,7 +104,7 @@ def context_files(p40, contexts):
             e["path"] = path + ".gz"
         else:
             data = p40.seal(p40.gzip_stored(body), p40.file_key(bk, path), suite=p40.AES, form=p40.CDN, payload=p40.GZIP,
-                            key_id=p40.KEY_ID, file_index=idx[path], variant=0, path=path)
+                            key_id=key_id, file_index=idx[path], variant=0, path=path)
             e["path"] = path + ".qle"
         e["size"] = len(data)
         e["sha256"] = hashlib.sha256(data).hexdigest()
@@ -156,7 +167,7 @@ def main(argv=None):
     spki = p40.spki(install.public_key())
     ih = p40.sha256(spki)
     now = int(time.time())
-    # the signed config: the build for this app (SPEC 2a) and its key id, no base (qlab-api sdk4-server, 18.4.5),
+    # the signed config: the build for this app (SPEC 2a) and its key id, no base (as the API server signs it, 18.4.5),
     # analytics on
     rec = {"model": "Quran-Lab/tajweedformer-v4", "model_id": "v4.0", "folder": "sdk/v4.0", "revision": build,
            "version": man["version"], "key_id": man["encryption"]["key_id"]}
@@ -184,6 +195,38 @@ def main(argv=None):
     # 4.0.2 (SPEC 16.7): one model host (ENDPOINTS_40.md 28.2's endpoints), so a resume goes back to the host that gave
     # the validator (tf40_tests requests)
     signed("config_one_models", dict(cfg, endpoints={"models": ["cdn.quranlab.ai"]}))
+    if a.contexts:
+        # 4.1.0: reference packs made from the vector table, and configs naming them
+        here = os.path.dirname(os.path.abspath(__file__))
+        table = open(os.path.join(here, "data", "sdk_4.0.0", "reference_vectors", "table.zfx"), "rb").read()
+        assert table[:8] == b"ZFTJEXP1" and table[72:104].hex() == TJ3_SHA256
+        packs = {}
+
+        def pack(data, **over):
+            gz = gzip.compress(data, compresslevel=9, mtime=0)
+            ref = {"riwaya": "hafs", "path": "", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                   "gz_sha256": hashlib.sha256(gz).hexdigest(), "gz_size": len(gz), "tokens_sha256": table[72:104].hex()}
+            ref.update(over)
+            ref["path"] = "/reference/%s/%s/expected_tj3.zfx.gz" % (ref["riwaya"], ref["sha256"])
+            packs[ref["sha256"]] = gz.hex()
+            return ref
+
+        other = "ab" * 32
+        signed("ref_config", dict(cfg, reference=pack(table)))
+        signed("ref_config2", dict(cfg, reference=pack(table[:40] + bytes([1] * 32) + table[72:])))
+        signed("ref_config_gzsha", dict(cfg, reference=pack(table, gz_sha256=other)))
+        signed("ref_config_sha", dict(cfg, reference=pack(table, sha256="cd" * 32)))
+        signed("ref_config_size", dict(cfg, reference=pack(table, size=len(table) + 1)))
+        signed("ref_config_tokens", dict(cfg, reference=pack(table, tokens_sha256=other)))
+        signed("ref_config_hdr", dict(cfg, reference=pack(table[:72] + bytes.fromhex(other) + table[104:])))
+        signed("ref_config_magic", dict(cfg, reference=pack(b"ZFTJEXQ1" + table[8:])))
+        signed("ref_config_warsh", dict(cfg, reference=dict(pack(table), riwaya="warsh")))
+        other_table = table[:72] + bytes.fromhex(other) + table[104:]
+        signed("ref_config_other", dict(cfg, reference=pack(other_table, tokens_sha256=other)))
+        out["ref_other_sha256"] = hashlib.sha256(other_table).hexdigest()
+        out["ref_packs"] = packs
+        out["ref_table_sha256"] = hashlib.sha256(table).hexdigest()
+        out["ref_table2_sha256"] = hashlib.sha256(table[:40] + bytes([1] * 32) + table[72:]).hexdigest()
     # the install certificate (18.4.3): desktop, unattested, the test key does both (one software key)
     cert = {"app": "windows:com.example.recite", "platform": "windows", "key": "apps-one", "install": ih.hex(), "sign": ih.hex(),
             "att": "none", "hw": 0, "iat": now - 60, "exp": now + 10 * 365 * 86400, "recheck": 0, "batch": "-", "digest": "-"}
@@ -203,7 +246,7 @@ def main(argv=None):
     out["lease"] = {"v": 1, "lease": p40.b64u(made["lease"]), "iat": iat, "exp": exp, "refresh_after": ra,
                     "base": f"https://cdn.quranlab.ai/models/lease/Quran-Lab/tajweedformer-v4/{build}/sdk/v4.0/", "install_cert": out["cert"]}
     # the same install's next lease, issued 30 hours after the first (past its exp, as a server whose clock moved on with
-    # the device's issues it): tf40_tests lease_clock, the staging run's clock case of 11-15
+    # the device's issues it): tf40_tests lease_clock, a device clock moved by hand past exp
     iat2 = iat + 30 * 3600
     f2 = dict(f, lease_id=os.urandom(16), iat=iat2, exp=iat2 + 86400 - 600, refresh_after=iat2 + 43200 + 1234)
     made2 = p40.make_lease(f2, bk=bk, kcore=p40.k_core(p40.CORE_ROOT, "4.0.0-c1"), signer=p40.SIGNER, wrap=1,
@@ -221,6 +264,34 @@ def main(argv=None):
     made7 = p40.make_lease(f7, bk=bk, kcore=p40.k_core(p40.CORE_ROOT, "4.0.0-c1"), signer=p40.SIGNER, wrap=1,
                            install_pub=install.public_key(), eph_priv=p40.ec.generate_private_key(p40.ec.SECP256R1()))
     out["lease_7d"] = dict(out["lease"], lease=p40.b64u(made7["lease"]), exp=f7["exp"], refresh_after=f7["refresh_after"])
+    if a.contexts and not a.testbuild:
+        # 4.1.0: an update of this build, with its own version and key id (a production update's), its config and lease
+        version2, key_id2 = "4.1.1", p40.stream("quranlab-test-key-id-update", 16)
+        files2 = context_files(p40, contexts, key_id=key_id2, version=version2)
+        m2 = dict(man, version=version2, revision=man["revision"] + "-update", encryption=dict(man["encryption"], key_id=key_id2.hex()),
+                  files=[{k: e[k] for k in ("path", "size", "sha256", "platforms", "soc", "context", "role", "need", "encoding", "decoded")}
+                         for e, _, _ in files2])
+        m2.pop("signature", None)
+        m2["signature"] = base64.b64encode(p40.SIGNER.sign(p40.manifest_text(m2).encode())).decode()
+        mbytes2 = json.dumps(m2, indent=1).encode()
+        build2 = hashlib.sha256(mbytes2).hexdigest()[:40]
+        out["b2_build"] = build2
+        out["b2_manifest"] = mbytes2.decode()
+        out["b2_files"] = {e["path"]: data.hex() for e, data, _ in files2}
+        signed("b2_config", dict(cfg, recommended=dict(rec, revision=build2, version=version2, key_id=key_id2.hex())))
+        bk2 = p40.build_key(p40.MODEL_ROOT, key_id2, man["model_id"], version2)
+        fb2 = dict(f, lease_id=os.urandom(16), key_id=key_id2, build=build2, version=version2)
+        madeb2 = p40.make_lease(fb2, bk=bk2, kcore=p40.k_core(p40.CORE_ROOT, "4.0.0-c1"), signer=p40.SIGNER, wrap=1,
+                                install_pub=install.public_key(), eph_priv=p40.ec.generate_private_key(p40.ec.SECP256R1()))
+        out["b2_lease"] = dict(out["lease"], lease=p40.b64u(madeb2["lease"]),
+                               base=f"https://cdn.quranlab.ai/models/lease/Quran-Lab/tajweedformer-v4/{build2}/sdk/v4.0/")
+        # contract 660664d (44.5 item 1): b2's lease issued 30 hours after the first, as lease_later is b1's (the build in
+        # use's lease ended by then, and the server leases the new build only)
+        fb2l = dict(fb2, lease_id=os.urandom(16), iat=iat2, exp=iat2 + 86400 - 600, refresh_after=iat2 + 43200 + 1234)
+        madeb2l = p40.make_lease(fb2l, bk=bk2, kcore=p40.k_core(p40.CORE_ROOT, "4.0.0-c1"), signer=p40.SIGNER, wrap=1,
+                                 install_pub=install.public_key(), eph_priv=p40.ec.generate_private_key(p40.ec.SECP256R1()))
+        out["b2_lease_later"] = dict(out["b2_lease"], lease=p40.b64u(madeb2l["lease"]), iat=iat2, exp=fb2l["exp"],
+                                     refresh_after=fb2l["refresh_after"])
     # the weekly data pieces (18.6.7), from the contract's vectors: signed by the test signer the test Core pins
     pv = json.load(open(os.path.join(a.contract, "vectors", "piece.json"), encoding="utf-8"))
     byid = {p["id"]: p["b64u"] for p in pv["pieces"]}

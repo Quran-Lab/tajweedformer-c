@@ -20,6 +20,31 @@ typedef struct {
   TfMutex lock;
   TfThread launch;
   int launch_on;
+  TfThread resume; /* 4.0.5 (38.5): the owed download, resumed at the Client's start */
+  int resume_on;
+  /* the downloads' lock: the resume holds it, and tf_client_model and tf_client_prefetch take it before the Api's lock,
+   * so they join a resume in flight; the calls that only read (the storage report, the diagnosis) never wait for one.
+   * resume_cancel ends the resume alone (tf_client_remove_models, the Client's destroy) */
+  TfMutex dl_lock;
+  volatile int resume_cancel;
+  /* 38.5 item 7: the resume's progress, for a prefetch that joins it (under plock) */
+  TfMutex plock;
+  long long rp_done, rp_total;
+  /* 4.1.0 (UPDATE_41.md): the update's thread (tf__store_update: the new build's download beside the build in use, its
+   * window, its trial), started by the timer and by tf_client_model; upd_lock: one update's work at a time (a prefetch's
+   * waits for it). Never the downloads' lock: an app's open never waits for an update */
+  TfMutex upd_lock, ulock;
+  TfThread upd;
+  int upd_on;
+  int closing; /* the Client's destroy began (under ulock): no update thread starts any more */
+  volatile int upd_running;
+  /* the update's stop: tf_client_remove_models sets it (the update's download and install end; its work ends before the
+   * files go, under upd_lock), and so does the destroy */
+  volatile int upd_cancel;
+  /* the update's work is asked again (a prefetch fetched a config while the thread ran with an older one): the thread runs
+   * once more before it ends */
+  volatile int upd_again;
+  TfMutex alock; /* upd_again and upd_running read and changed together: no prefetch's ask is lost at a thread's end */
   TfModel *model;      /* the Model tf_client_model gave out, while it is open */
   int orphan;          /* a Model outlived this Client (tf_client_destroy with it open): its files are not removed here */
   int refs;
@@ -77,6 +102,91 @@ static int fail(TfClient *c, int rc) {
 void tf__client_cancel_calls(TfClient *c, int on);
 
 static void launch_thread(void *arg) { tf__client_launch((TfClient *)arg); }
+/* 4.0.5 (CONTINUITY_40.md 38.5): the owed download goes on at once, with nothing before its first request but the app
+ * token; under the Api's lock, so an app's tf_client_model or tf_client_prefetch meanwhile joins it (it waits, then finds
+ * the files in place) and never sends a second request for the same bytes */
+static void resume_progress(void *user, long long done, long long total) {
+  Api *a = (Api *)user;
+  tf_mutex_lock(&a->plock);
+  a->rp_done = done;
+  a->rp_total = total;
+  tf_mutex_unlock(&a->plock);
+}
+int tf__update_threads;                  /* tests: update threads started */
+void (*tf__update_kick_test_hook)(void); /* tests: inside the kick, after its first check */
+void (*tf__update_thread_test_hook)(void);
+void (*tf__update_thread_end_hook)(void);
+void (*tf__remove_busy_test_hook)(TfClient *c);
+double tf__remove_wait_s = 10;
+volatile int *tf__client_update_stop(TfClient *c) {
+  Api *a = c ? api(c) : NULL;
+  return a ? &a->upd_cancel : NULL;
+}
+static void update_thread(void *arg) {
+  __atomic_add_fetch(&tf__update_threads, 1, __ATOMIC_SEQ_CST);
+  TfClient *c = (TfClient *)arg;
+  Api *a = api(c);
+  tf_mutex_lock(&a->upd_lock);
+  for (int runs = 0;; ++runs) {
+    __atomic_store_n(&a->upd_again, 0, __ATOMIC_SEQ_CST);
+    if (!tf__client_cancel_flag(c)[0]) tf__store_update(c, 1);
+    if (tf__update_thread_test_hook) tf__update_thread_test_hook();
+    /* the thread ends only with no ask pending, and says so under the same lock a prefetch asks under: an ask after this
+     * finds the thread ended and starts another (tf_client_prefetch) */
+    tf_mutex_lock(&a->alock);
+    const int more = __atomic_load_n(&a->upd_again, __ATOMIC_SEQ_CST) && !tf__client_cancel_flag(c)[0] && runs < 3;
+    if (!more) __atomic_store_n(&a->upd_running, 0, __ATOMIC_RELEASE);
+    tf_mutex_unlock(&a->alock);
+    if (!more) break;
+  }
+  if (tf__update_thread_end_hook) tf__update_thread_end_hook();
+  tf_mutex_unlock(&a->upd_lock);
+}
+void tf__client_update_kick(TfClient *c) {
+  Api *a = c ? api(c) : NULL;
+  if (!a || tf__client_cancel_flag(c)[0]) return;
+  if (tf__update_kick_test_hook) tf__update_kick_test_hook();
+  tf_mutex_lock(&a->ulock);
+  /* looked at again under the lock: a destroy that began after the first look has joined the thread and may free the Client */
+  if (a->closing || tf__client_cancel_flag(c)[0]) {
+    tf_mutex_unlock(&a->ulock);
+    return;
+  }
+  if (a->upd_on && !__atomic_load_n(&a->upd_running, __ATOMIC_ACQUIRE)) {
+    tf_thread_join(a->upd);
+    a->upd_on = 0;
+  }
+  if (!a->upd_on) {
+    __atomic_store_n(&a->upd_running, 1, __ATOMIC_RELEASE);
+    if (!tf_thread_start(&a->upd, update_thread, c)) a->upd_on = 1;
+    else __atomic_store_n(&a->upd_running, 0, __ATOMIC_RELEASE);
+  }
+  tf_mutex_unlock(&a->ulock);
+}
+static void resume_thread(void *arg) {
+  TfClient *c = (TfClient *)arg;
+  Api *a = api(c);
+  tf_mutex_lock(&a->dl_lock);
+  if (!tf__client_cancel_flag(c)[0] && !a->resume_cancel) tf__store_resume(c, &a->resume_cancel, resume_progress, a);
+  tf_mutex_unlock(&a->dl_lock);
+}
+/* 38.5 item 7: a prefetch joins a resume in flight; while it waits for the downloads' lock it reports the resume's
+ * progress from the kept bytes on, then its own */
+static void dl_join(Api *a, const TfFetch *f) {
+  long long last = -1;
+  while (!tf_mutex_trylock(&a->dl_lock)) {
+    if (f && f->on_progress) {
+      tf_mutex_lock(&a->plock);
+      const long long d = a->rp_done, t = a->rp_total;
+      tf_mutex_unlock(&a->plock);
+      if (t > 0 && d != last) {
+        last = d;
+        f->on_progress(f->user, d, t);
+      }
+    }
+    tf__sleep_ms(50);
+  }
+}
 
 /* where the SDK keeps its state when the app names no folder: per user and per app */
 static char *default_storage(const char *app_id) {
@@ -162,11 +272,18 @@ TfClient *tf_client_create2(const TfClientOptions *options, const TfClientOption
     return NULL;
   }
   tf_mutex_init(&a->lock);
+  tf_mutex_init(&a->dl_lock);
+  tf_mutex_init(&a->plock);
+  tf_mutex_init(&a->upd_lock);
+  tf_mutex_init(&a->ulock);
+  tf_mutex_init(&a->alock);
   *tf__client_api_slot(c) = a;
   spin_lock();
   g_client = c;
   spin_unlock();
   if (!tf__client_no_timer && !tf_thread_start(&a->launch, launch_thread, c)) a->launch_on = 1;
+  /* 4.0.5 (38.5 item 1): an owed download resumes now, on a thread of its own beside the launch thread */
+  if (tf__client_resume_on && tf__store_owed(c) && !tf_thread_start(&a->resume, resume_thread, c)) a->resume_on = 1;
   tf__clear_error();
   return c;
 }
@@ -180,7 +297,15 @@ void tf_client_destroy(TfClient *c) {
   if (a) {
     /* the launch thread may be inside a request: it is abandoned, not waited for */
     tf__client_cancel_calls(c, 1);
+    tf__http_cancel(&a->resume_cancel);
+    tf__http_cancel(&a->upd_cancel); /* the update's download ends too */
     if (a->launch_on) tf_thread_join(a->launch);
+    if (a->resume_on) tf_thread_join(a->resume); /* its download ends at the cancel and keeps its bytes (16.3) */
+    tf_mutex_lock(&a->ulock);
+    a->closing = 1; /* no kick starts a thread from here (the timer is stopped later, in tf__client_close) */
+    if (a->upd_on) tf_thread_join(a->upd); /* 4.1.0: the update's work ends at the cancel (its window's put-back included) */
+    a->upd_on = 0;
+    tf_mutex_unlock(&a->ulock);
     api_lock(a);
     if (a->model) {
       /* a Model that outlives its Client keeps running, alone, with the Client's count of its holders (4.0.2) */
@@ -197,6 +322,11 @@ void tf_client_destroy(TfClient *c) {
     free(a->storage_json);
     free(a->diag_json);
     free(a->items_json);
+    tf_mutex_destroy(&a->plock);
+    tf_mutex_destroy(&a->alock);
+    tf_mutex_destroy(&a->ulock);
+    tf_mutex_destroy(&a->upd_lock);
+    tf_mutex_destroy(&a->dl_lock);
     tf_mutex_destroy(&a->lock);
     free(a);
   }
@@ -216,14 +346,17 @@ void tf__client_test_model(TfClient *c, TfModel *m, int holders) {
 }
 
 /* tf_model_close of a Model the Client gave out: 1 while another holder remains (the Model stays open) */
+/* a holder's close of the Model the Client gave out: 1 when other holders keep it, 0 for the last; -1 when it is not (or no
+ * longer) the Client's: a destroy on another thread let it go while this close waited, and the Model's own count of its
+ * holders, handed over then, decides */
 int tf__client_model_release(TfClient *c, TfModel *m) {
   Api *a = api(c);
-  if (!a) return 0;
+  if (!a) return -1;
   api_lock(a);
-  int keep = 0;
+  int keep = -1;
   if (a->model == m) {
-    if (--a->refs > 0) keep = 1;
-    else a->model = NULL;
+    keep = --a->refs > 0;
+    if (!keep) a->model = NULL;
   }
   api_unlock(a);
   return keep;
@@ -240,19 +373,42 @@ TfClient *tf__client_create2_with_key(const TfClientOptions *options, const TfCl
   return c;
 }
 
+/* 4.0.5 (API_40.md 37.5): the first ask of this process for a model (tf_client_model, tf_client_prefetch), timed to a model
+ * ready to take or to its failure; one count per process, never a later ask */
+double (*tf__ready_clock)(void);
+static double ready_now(void) { return tf__ready_clock ? tf__ready_clock() : tf__now_s(); }
+static volatile long g_ready_asked;
+static int ready_first_ask(void) {
+#ifdef _WIN32
+  return InterlockedCompareExchange(&g_ready_asked, 1, 0) == 0;
+#else
+  return __sync_bool_compare_and_swap(&g_ready_asked, 0, 1);
+#endif
+}
+void tf__ready_reset(void) { g_ready_asked = 0; } /* tests: as a new process */
+
 TfModel *tf_client_model(TfClient *c, const TfModelOptions *options) {
+  const int first_ask = c && ready_first_ask();
+  const double t_ask = ready_now();
   Api *a = api(c);
   if (!a) {
     tf__raise(tf__null_handle("client"));
     return NULL;
   }
   tf__clear_error();
+  /* 4.0.5: the call holds the Client to its end, so a tf_client_destroy on another thread (which ends the call's download
+   * and waits for its locks) frees nothing the call still reads after them: the ready count, the downloads' lock */
+  tf__client_hold(c);
+  tf_mutex_lock(&a->dl_lock); /* 4.0.5 (38.5 item 7): a resume in flight is joined, never asked for again */
   api_lock(a);
   if (a->model) {
     /* the Model is open already: the same one, held once more */
     a->refs++;
     TfModel *m = a->model;
     api_unlock(a);
+    tf_mutex_unlock(&a->dl_lock);
+    if (first_ask) tf__client_count_ready(c, 1, ready_now() - t_ask);
+    tf__client_unhold(c);
     return m;
   }
   TfFetch f;
@@ -262,6 +418,10 @@ TfModel *tf_client_model(TfClient *c, const TfModelOptions *options) {
   TfModelOpen open;
   memset(&open, 0, sizeof open);
   TfModel *m = NULL;
+  /* 4.1.0 (UPDATE_41.md 44.3): the first step of the app's open, before the build to open is chosen: a passed trial switches
+   * (current.json written and confirmed); a trial whose lease is held or kept valid runs (no request); nothing of it is the
+   * app's. The open then opens the build the outcome leaves current */
+  tf__store_update_open(c, options ? options->threads : 0, options ? options->pin : 0);
   tf__app_call++; /* its failures reach the app and are reported there (24.1) */
   if (tf__store_fetch(c, &f, dir, sizeof dir, &open) == 0) {
     if (options) {
@@ -273,12 +433,16 @@ TfModel *tf_client_model(TfClient *c, const TfModelOptions *options) {
   if (m) {
     a->model = m;
     a->refs = 1;
-    tf__store_prune(c, tf_model_build(m)); /* builds an update replaced */
+    tf__store_prune(c, tf_model_build(m)); /* builds a switch replaced (44.2 item 3: current.json names the build in use) */
   } else {
     fail(c, -1);
   }
   tf__app_call--;
   api_unlock(a);
+  tf_mutex_unlock(&a->dl_lock);
+  if (m && !tf__client_no_timer) tf__client_update_kick(c); /* 4.1.0: a new build's download beside it, on its own thread */
+  if (first_ask) tf__client_count_ready(c, m != NULL, ready_now() - t_ask); /* 37.5: open, ready to take */
+  tf__client_unhold(c);
   return m;
 }
 
@@ -286,6 +450,8 @@ int tf_client_prefetch(TfClient *c, const TfPrefetchOptions *options) {
   tf__clear_error();
   Api *a = api(c);
   if (!a) return tf__fail(TF_ERR_INVALID_ARGUMENT, "no client");
+  const int first_ask = ready_first_ask();
+  const double t_ask = ready_now();
   TfFetch f;
   memset(&f, 0, sizeof f);
   if (options) {
@@ -294,6 +460,8 @@ int tf_client_prefetch(TfClient *c, const TfPrefetchOptions *options) {
     f.user = options->user;
   }
   char dir[1024];
+  tf__client_hold(c); /* as tf_client_model's: a destroy on another thread waits for the call's end */
+  dl_join(a, &f); /* 4.0.5 (38.5 item 7): a resume in flight is joined (its progress reported), never asked for again */
   api_lock(a);
   /* the failure is recorded on the Client before the lock is let go: a tf_client_destroy on another thread ends
    * a download in flight (3.1.3), waits for this lock and then frees the Client */
@@ -301,6 +469,29 @@ int tf_client_prefetch(TfClient *c, const TfPrefetchOptions *options) {
   const int rc = fail(c, tf__store_fetch(c, &f, dir, sizeof dir, NULL));
   tf__app_call--;
   api_unlock(a);
+  tf_mutex_unlock(&a->dl_lock);
+  /* 4.1.0 (44.2, 44.3): a new build beside the build in use: downloaded now, with no lease, and its trial in a window between
+   * takes (the open, warm chunk and close while no model is open; else the next open's). Never the prefetch's error, and
+   * never under a lock an app's open takes: an open meanwhile ends the window and waits only for a trial's local open, warm
+   * chunk and close. When the update's thread runs, the prefetch does not wait for it: the thread runs once more, with the
+   * config the prefetch fetched (its run may have begun with an older one), and the prefetch returns with its own work
+   * done. Never once the destroy began (the Client's cancel, its closing) or while the files go (tf_client_remove_models):
+   * tf__store_update looks at both stops itself */
+  if (rc == 0) {
+    if (tf_mutex_trylock(&a->upd_lock)) {
+      if (!__atomic_load_n(&a->closing, __ATOMIC_SEQ_CST)) tf__store_update(c, 1);
+      tf_mutex_unlock(&a->upd_lock);
+    } else {
+      tf_mutex_lock(&a->alock);
+      __atomic_store_n(&a->upd_again, 1, __ATOMIC_SEQ_CST);
+      const int ended = !__atomic_load_n(&a->upd_running, __ATOMIC_ACQUIRE);
+      tf_mutex_unlock(&a->alock);
+      if (ended) tf__client_update_kick(c); /* the thread had decided to end: another one runs the work */
+    }
+    tf__clear_error();
+  }
+  if (first_ask) tf__client_count_ready(c, rc == 0, ready_now() - t_ask); /* 37.5: the files in place */
+  tf__client_unhold(c);
   return rc;
 }
 
@@ -322,10 +513,43 @@ int tf_client_remove_models(TfClient *c) {
   tf__clear_error();
   Api *a = api(c);
   if (!a) return tf__fail(TF_ERR_INVALID_ARGUMENT, "no client");
+  /* 4.0.5 (38.3): removing the model files ends an owed download: a resume in flight is cancelled first. 4.1.0: and the
+   * update's work (its download and install end at its stop); the files go only after it ended (upd_lock, taken before the
+   * downloads' lock and the Api's, as nothing takes them the other way round) */
+  tf__http_cancel(&a->resume_cancel);
+  tf__http_cancel(&a->upd_cancel);
+  tf__client_hold(c);
+  /* the update's work ends at its stop (its download and install, its lease requests, the trial's open, the put-back's
+   * request and the report are skipped once it is set); a stage already running is waited for at most
+   * tf__remove_wait_s, then nothing is removed and the call says so (call again) */
+  const double until = tf__now_s() + tf__remove_wait_s;
+  int locked = 0;
+  while (!(locked = tf_mutex_trylock(&a->upd_lock)) && tf__now_s() < until) tf__sleep_ms(20);
+  if (!locked) {
+    if (!tf__client_cancel_flag(c)[0]) {
+      if (tf__remove_busy_test_hook) tf__remove_busy_test_hook(c);
+      __atomic_store_n(&a->upd_cancel, 0, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&a->resume_cancel, 0, __ATOMIC_SEQ_CST); /* nothing was removed: an owed download may go on */
+      /* a destroy that began meanwhile (it sets the Client's cancel before the others): its stops stand */
+      if (tf__client_cancel_flag(c)[0]) {
+        tf__http_cancel(&a->upd_cancel);
+        tf__http_cancel(&a->resume_cancel);
+      }
+    }
+    const int out = fail(c, tf__fail(TF_ERR_STORAGE_FAILED, "a model update is still ending its current step: call tf_client_remove_models again"));
+    tf__client_unhold(c);
+    return out;
+  }
+  tf_mutex_lock(&a->dl_lock);
   api_lock(a);
   const int rc = a->model ? tf__fail(TF_ERR_STORAGE_FAILED, "a Model of these files is open: close it first") : tf__store_remove(c);
   api_unlock(a);
-  return fail(c, rc);
+  tf_mutex_unlock(&a->dl_lock);
+  if (!tf__client_cancel_flag(c)[0]) __atomic_store_n(&a->upd_cancel, 0, __ATOMIC_SEQ_CST); /* the next update's work runs */
+  tf_mutex_unlock(&a->upd_lock);
+  const int out = fail(c, rc);
+  tf__client_unhold(c);
+  return out;
 }
 
 int tf_client_report_checks(TfClient *c, const char *rule, int checked, int flagged) {
@@ -490,7 +714,7 @@ int tf_client_diagnose(TfClient *c, TfDiagnosis *out) {
     else tf_buf_puts(&b, "null");
     /* contract sdk_4.0.0 DIAGNOSIS_40 (section 25): the class from the lease's flags bit 3 (18.4.6: accelerator
      * programs, the attested class: "attested", else "standard"), never from exp - iat (18.4.7.2: how long a lease
-     * lasts is the server's, qlab-api lease_days); the refresh time; the grace's end (18.4.7.1) */
+     * lasts is the server's to set); the refresh time; the grace's end (18.4.7.1) */
     const int held = pm && ls.has_lease && !ls.stopped && strcmp(lease, "none") != 0;
     int accel = -1;
     if (held) {
