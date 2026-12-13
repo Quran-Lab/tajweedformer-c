@@ -40,6 +40,9 @@ struct TfClient {
   TfClientConfig o;
   char *key, *app_id, *platform, *app_name, *app_version, *api, *cdn, *dir, *language;
   char trusted_hex[65]; /* the config and manifest signing key in force */
+  char ktag[48];        /* 4.1.1, section 50: the key's id (tf__key_id_of), or for a string not of that form "_" and 16 hex
+                           of its SHA-256; the stored state and the build in use are this key's */
+  char legacy_owner[48]; /* section 50.2 item 3: the key a current-build record from before 4.1.1 belongs to */
   char pin[24];         /* the model version the app pinned (sent as model_version), "" for none */
   char config_pin[24];  /* the pin the stored config was asked with */
   char stop_code[48];   /* the server's error code that stopped the network calls of this launch */
@@ -681,11 +684,86 @@ void tf__client_token_forget(TfClient *c) {
   tf_mutex_unlock(&c->lock);
 }
 
+/* ------------------------------------------------------------------ 4.1.1, section 50 (KEY_BUILDS_50.md): a key's own state
+ * One storage folder may serve two keys of one app (the default folder is per app id: a debug build with the development
+ * key and a release build with the production key). What a Client keeps from its key's answers is that key's: the app
+ * token, the stored config with its etag, expiry and pin, the registration day and a remembered refusal (client.json names
+ * the key it was written for), and the build in use (tf_store.c: models/current.<key tag>.json). */
+static int az09(char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'); }
+static int b64u_char(char ch) { return az09(ch) || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '-'; }
+/* 50.1: 1 with the id of a key qlk_v1_<id>_<22 base64url> (id: [a-z0-9][a-z0-9-]{1,38}[a-z0-9]), else 0 */
+int tf__key_id_of(const char *key, char out[48]) {
+  out[0] = 0;
+  if (!key || strncmp(key, "qlk_v1_", 7)) return 0;
+  const char *s = key + 7;
+  const size_t n = strlen(s);
+  if (n < 3 + 1 + 22) return 0;
+  const char *sig = s + n - 22;
+  if (sig[-1] != '_') return 0;
+  for (const char *q = sig; *q; ++q)
+    if (!b64u_char(*q)) return 0;
+  const size_t idn = (size_t)(sig - 1 - s);
+  if (idn < 3 || idn > 40 || !az09(s[0]) || !az09(s[idn - 1])) return 0;
+  for (size_t i = 1; i + 1 < idn; ++i)
+    if (!az09(s[i]) && s[i] != '-') return 0;
+  memcpy(out, s, idn);
+  out[idn] = 0;
+  return 1;
+}
+/* the key's tag: its id, else "_" and 16 hex of SHA-256 of the string (never an id: an id has no '_') */
+static void key_tag(const char *key, char out[48]) {
+  if (tf__key_id_of(key, out)) return;
+  uint8_t h[32];
+  char hx[17];
+  tf_sha256(key ? key : "", key ? strlen(key) : 0, h);
+  tf_hex_encode(h, 8, hx);
+  out[0] = '_';
+  memcpy(out + 1, hx, 17);
+}
+/* 50.1: 1 with the `k` claim of an app token's payload (qlt_v1. or qlt_v2., base64url JSON, then '.' and the signature),
+ * else 0 (a token not of that form, a payload that is not JSON, no `k`, or one that is not text) */
+int tf__token_key(const char *token, char out[48]) {
+  out[0] = 0;
+  if (!token || (strncmp(token, "qlt_v1.", 7) && strncmp(token, "qlt_v2.", 7))) return 0;
+  const char *p = token + 7, *dot = strchr(p, '.');
+  if (!dot || dot - p < 16 || dot - p > 640 || !dot[1]) return 0;
+  for (const char *q = p; q < dot; ++q)
+    if (!b64u_char(*q)) return 0;
+  for (const char *q = dot + 1; *q; ++q)
+    if (!b64u_char(*q)) return 0;
+  char pl[641];
+  uint8_t buf[512];
+  memcpy(pl, p, (size_t)(dot - p));
+  pl[dot - p] = 0;
+  const int n = tf_base64_decode(pl, buf, sizeof buf - 1);
+  if (n <= 0) return 0;
+  TfJson *j = tf_json_parse((const char *)buf, (size_t)n, NULL);
+  const char *k = tf_json_str(tf_json_get(j, "k"));
+  const int ok = k && *k && strlen(k) < 48;
+  if (ok) snprintf(out, 48, "%s", k);
+  tf_json_free(j);
+  return ok;
+}
+/* 50.2 item 1: a stored token that names another key is never sent; one that names no key is kept */
+int tf__token_use(const char *own, const char *token) {
+  char k[48];
+  return !tf__token_key(token, k) || !strcmp(k, own ? own : "");
+}
+/* 50.2 item 2: whose the stored state is: the key it was written with; state from before 4.1.1 (no key) the key its stored
+ * token names, else the Client's own */
+void tf__state_owner(const char *own, const char *stored_key, const char *token_key, char out[48]) {
+  snprintf(out, 48, "%s", stored_key && *stored_key ? stored_key : token_key && *token_key ? token_key : own ? own : "");
+}
+const char *tf__client_key_tag(const TfClient *c) { return c->ktag; }
+const char *tf__client_legacy_owner(const TfClient *c) { return c->legacy_owner[0] ? c->legacy_owner : c->ktag; }
+
 /* ------------------------------------------------------------------ state */
 static void save_state(TfClient *c) {
   TfBuf b;
   tf_buf_init(&b);
-  tf_buf_printf(&b, "{\"v\":1,\"bucket\":%d,\"installed\":true,\"pending_new_install\":%s,\"token\":", c->bucket,
+  tf_buf_puts(&b, "{\"v\":1,\"key\":"); /* 50.2 item 2: the key the token, the config and the refusal below are */
+  tf_buf_json_str(&b, c->ktag);
+  tf_buf_printf(&b, ",\"bucket\":%d,\"installed\":true,\"pending_new_install\":%s,\"token\":", c->bucket,
                 c->new_install ? "true" : "false");
   tf_buf_json_str(&b, c->token);
   tf_buf_printf(&b, ",\"token_exp\":%lld,\"etag\":", c->token_exp);
@@ -710,12 +788,25 @@ static void load_state(TfClient *c) {
   free(p);
   TfJson *j = have ? tf_json_parse(text, n, NULL) : NULL;
   free(text);
+  /* 50.2 item 2: the key this state is (state written before 4.1.1 names none: its token's key, else this Client's) */
+  char sk[48] = "", tk[48] = "", owner[48];
+  const char *skp = j ? tf_json_str(tf_json_get(j, "key")) : NULL, *tok = j ? tf_json_str(tf_json_get(j, "token")) : NULL;
+  if (skp && strlen(skp) < sizeof sk) snprintf(sk, sizeof sk, "%s", skp);
+  if (tok) tf__token_key(tok, tk);
+  tf__state_owner(c->ktag, sk, tk, owner);
+  /* item 3: a current-build record from before 4.1.1 is the record of the key that owned this state */
+  snprintf(c->legacy_owner, sizeof c->legacy_owner, "%s", sk[0] ? c->ktag : owner);
+  const int mine = !strcmp(owner, c->ktag);
   if (j) {
     const TfJson *b = tf_json_get(j, "bucket");
     c->bucket = b && b->type == TJ_NUM ? (int)b->num : -1;
     const TfJson *pn = tf_json_get(j, "pending_new_install");
     c->new_install = pn && pn->boolean;
-    if (tf_json_str(tf_json_get(j, "token"))) snprintf(c->token, sizeof c->token, "%s", tf_json_str(tf_json_get(j, "token")));
+  }
+  /* another key's token, config, registration day and refusal stay its own: this Client asks for its own (the bucket and
+   * the first-launch mark are the install's, for every key) */
+  if (j && mine) {
+    if (tok && tf__token_use(c->ktag, tok)) snprintf(c->token, sizeof c->token, "%s", tok);
     const TfJson *te = tf_json_get(j, "token_exp");
     c->token_exp = te && te->type == TJ_NUM ? (long long)te->num : 0;
     if (tf_json_str(tf_json_get(j, "etag"))) snprintf(c->etag, sizeof c->etag, "%s", tf_json_str(tf_json_get(j, "etag")));
@@ -733,6 +824,8 @@ static void load_state(TfClient *c) {
     }
     const TfJson *po = tf_json_get(j, "remove_models");
     c->purge = po && po->type == TJ_BOOL && po->boolean;
+  }
+  if (j) {
     tf_json_free(j);
   } else {
     c->bucket = -1;
@@ -743,10 +836,10 @@ static void load_state(TfClient *c) {
     tf_random_bytes(r, sizeof r);
     c->bucket = (int)(((uint32_t)r[0] << 8 | r[1]) % 100);
   }
-  /* the stored verified config, if still valid */
+  /* the stored verified config, if still valid (and this key's: another key's leaves config_exp at 0) */
   char *cp = spath(c, "config.body"), *body = NULL;
   size_t bn;
-  if (cp && !tf_read_file(cp, &body, &bn)) {
+  if (mine && cp && !tf_read_file(cp, &body, &bn)) {
     if (c->config_exp > now_unix()) c->config = body;
     else free(body);
   }
@@ -780,6 +873,7 @@ TfClient *tf__client_open(const TfClientConfig *opt) {
   tf_cond_init(&c->hcv);
   c->o = o;
   c->key = dupstr(o.key);
+  key_tag(c->key, c->ktag); /* section 50 */
   c->app_id = dupstr(o.app_id);
   c->platform = dupstr(o.platform ? o.platform : tf__platform_name());
   c->app_name = dupstr(o.app_name);

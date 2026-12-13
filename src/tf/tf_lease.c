@@ -1027,7 +1027,7 @@ static _Thread_local int t_saved; /* the last lease_once's answer was only kept 
 static _Thread_local TfLeaseEnd t_le;
 /* 4.1.0 (spec fix 17, PROTECTED_MODEL.md 18.4.7.4): the server's signed time of a lease answer goes to the Core before the
  * accept of the same answer, so the lease is judged at the server's time, when the Core has qlc_lease_time (a Core of the
- * clock anchor, QLC_CLOCK_ANCHOR: the pinned Core 4.1.0-c4 is one; UPDATE_41.md 44.8). Its status is never the app's error:
+ * clock anchor, QLC_CLOCK_ANCHOR: the pinned Core 4.1.1-c4 is one, as 4.1.0-c4 was; UPDATE_41.md 44.8). Its status is never the app's error:
  * the answer is taken as it is either way. */
 typedef int (*LeaseTimeFn)(qlc_core *c, const char *time, size_t n);
 int (*tf__lease_time_test)(qlc_core *c, const char *time, size_t n);

@@ -19,7 +19,7 @@
  *   item 5        the new build's lease refused (403, 404 build_unknown, 503): not now, no report, nothing of the build
  *                 in use's grace or row, no qlc_lease_attempt
  *   item 6        QLC_E_FILE after a fresh install: failed; on device forms an earlier process left: not now, removed
- *   item 7        the trial's lease answer's time goes to the Core before its accept; with the real test Core 4.1.0-c4, a
+ *   item 7        the trial's lease answer's time goes to the Core before its accept; with the real test Core of the c4 line, a
  *                 clock 2 days ahead takes the fresh lease because of it
  *   item 8        the lease floor; the hold read back after a restart; one re-lease per open, one request per 30 min */
 
@@ -221,7 +221,7 @@ static void upd_ios(const TfJson *fx, const char *work) {
         "update 2 (44.2 item 1): b1 open, the prefetch downloads b2 beside it with no lease (%d requests of b2 before the first lease request), "
         "then leases it (%d) and installs it in a window (%s)",
         b2_before, upd_leases(1), tf_error_name(rc));
-  CHECK(tf__pm_install_calls > i0 && upd_has(w, "models/current.json", b1) && upd_has(w, "install/lease.json", b1) && tf__pm_restores > r0 &&
+  CHECK(tf__pm_install_calls > i0 && upd_has(w, "models/current.test.json", b1) && upd_has(w, "install/lease.json", b1) && tf__pm_restores > r0 &&
             !upd_exists(w, "models/trial.json") && tf__pm_attempts_told == told0,
         "update 2 (44.5): after the window b1 is current, its kept lease back in the Core with no request (%d put back), the trial waits for an "
         "open (no model may open now), nothing told to the Core (%d)",
@@ -262,12 +262,12 @@ static void upd_switch(const TfJson *fx, const char *work) {
   upd_hooks(-1, -1, 0);
   const int rc = c ? tf_client_prefetch(c, NULL) : -1;
   upd_hooks_off();
-  CHECK(c && rc == 0 && upd_has(w, "models/trial.json", "\"passed\":true") && upd_has(w, "models/current.json", b1) && upd_has(w, "install/lease.json", b1),
+  CHECK(c && rc == 0 && upd_has(w, "models/trial.json", "\"passed\":true") && upd_has(w, "models/current.test.json", b1) && upd_has(w, "install/lease.json", b1),
         "update 3: no model open, the prefetch's trial passed (lease, install, open, one warm chunk, close); b1 still current, its lease back");
   upd_forget();
   TfModel *m = c ? tf_client_model(c, NULL) : NULL;
   snprintf(rel, sizeof rel, "models/%s/manifest.json", b1);
-  CHECK(!m && upd_has(w, "models/current.json", b2) && upd_exists(w, rel) && !g_f.leases && upd_has(w, "install/lease.json", b2) &&
+  CHECK(!m && upd_has(w, "models/current.test.json", b2) && upd_exists(w, rel) && !g_f.leases && upd_has(w, "install/lease.json", b2) &&
             !upd_exists(w, "models/trial.json"),
         "update 3 (44.2 item 3): the next open switches: current.json names b2 (confirmed), b2's kept lease in the Core with no request (%d), b1 kept "
         "until a b2 Model opens (the stand-in's engine refused it)",
@@ -286,7 +286,7 @@ static void upd_switch(const TfJson *fx, const char *work) {
   m = c ? tf_client_model(c, NULL) : NULL;
   tf__store_current_cut_test = 0;
   snprintf(rel, sizeof rel, "models/%s/manifest.json", b1);
-  CHECK(c && !m && rv_engine_error() && upd_has(w, "models/current.json", b1) && upd_exists(w, rel) && upd_has(w, "models/trial.json", "\"passed\":true"),
+  CHECK(c && !m && rv_engine_error() && upd_has(w, "models/current.test.json", b1) && upd_exists(w, rel) && upd_has(w, "models/trial.json", "\"passed\":true"),
         "update 3: current.json could not be written: b1 opens (the stand-in's engine), stays on disk, the passed trial switches at a later open");
   if (c) tf_client_destroy(c);
   g_f.cfg = NULL;
@@ -323,7 +323,7 @@ static void upd_deaths(const TfJson *fx, const char *work) {
   snprintf(want, sizeof want, "\"revision\":\"%s\"", upd_b2_version(fx));
   CHECK(c && upd_has(w, "models/failed.json", b2) && upd_has(w, "models/failed.json", "\"code\":\"crash\"") &&
             upd_has(w, "models/failed.json", "\"stage\":\"open\"") && upd_has(w, "issues.json", "\"code\":\"trial:open:crash\"") &&
-            upd_has(w, "issues.json", want) && !upd_exists(w, rel) && upd_has(w, "models/current.json", b1),
+            upd_has(w, "issues.json", want) && !upd_exists(w, rel) && upd_has(w, "models/current.test.json", b1),
         "update 4 (44.4): the second death fails b2: one update_failed trial:open:crash with b2's version, the failed-build record, b2's files gone");
   upd_forget();
   if (c) tf_client_prefetch(c, NULL);
@@ -422,7 +422,7 @@ static void upd_file(const TfJson *fx, const char *work) {
   if (c) tf_client_prefetch(c, NULL);
   tf__pm_open_fail_status = tf__pm_open_fail_detail = tf__pm_open_fail_times = 0;
   CHECK(c && upd_has(w, "models/failed.json", "\"code\":\"file:14\"") && upd_has(w, "issues.json", "\"code\":\"trial:open:file:14\"") &&
-            upd_has(w, "models/current.json", b1),
+            upd_has(w, "models/current.test.json", b1),
         "update 6: a device form refused (tag) after the trial's own install: failed, trial:open:file:14");
   if (c) tf_client_destroy(c);
   g_f.cfg = NULL;
@@ -497,7 +497,7 @@ static void rv_signed_time(const TfJson *fx, const char *work) {
 }
 
 /* ------------------------------------------------------------------ 44.11 item 7: a Core whose clock runs 2 days ahead (the
- * real test Core 4.1.0-c4's clock, spec fix 17: its boot counter 2 days on) takes the trial's fresh lease because the answer's
+ * real test Core's clock (the c4 line), spec fix 17: its boot counter 2 days on) takes the trial's fresh lease because the answer's
  * signed time went to it first; without the time it refuses the lease as expired */
 static void upd_clock_ahead(const TfJson *fx, const char *work) {
   const char *b2 = S(fx, "b2_build");
@@ -576,7 +576,7 @@ static void upd_thread(const TfJson *fx, const char *work) {
     done = upd_has(w, rel, "installed") && upd_has(w, "install/lease.json", b1);
     if (!done) tf__sleep_ms(50);
   }
-  CHECK(m1 && done && upd_leases(1) == 1 && upd_has(w, "models/current.json", b1),
+  CHECK(m1 && done && upd_leases(1) == 1 && upd_has(w, "models/current.test.json", b1),
         "update 9: the update's thread: b2 downloaded, leased and installed beside the open b1, b1's lease back, b1 current");
   if (m1) tf_model_close(m1);
   if (c) tf_client_destroy(c); /* joins the thread */
@@ -823,7 +823,7 @@ static void rv2_switch_needs_lease(const TfJson *fx, const char *work) {
   g_f.fail_url = "https://", g_f.fail_status = 0; /* no network */
   TfModel *m = c ? tf_client_model(c, NULL) : NULL;
   g_f.fail_url = NULL;
-  CHECK(c && passed && !m && upd_has(w, "models/current.json", b1) && upd_has(w, "models/trial.json", "\"passed\":true"),
+  CHECK(c && passed && !m && upd_has(w, "models/current.test.json", b1) && upd_has(w, "models/trial.json", "\"passed\":true"),
         "update: a passed trial, b2's lease neither held nor kept, offline: no switch, b1 current (the stand-in's engine refuses it), the "
         "switch at a later open");
   g_f.fail_url = NULL;
@@ -949,7 +949,7 @@ static void rv3_pass_releases(const TfJson *fx, const char *work) {
   upd_rm(w, rel); /* as a day later: b2's kept lease no longer usable */
   TfModel *m = c ? tf_client_model(c, NULL) : NULL;
   if (m) tf_model_close(m);
-  const int stayed = upd_has(w, "models/current.json", b1) && upd_has(w, "models/trial.json", "\"passed\":true");
+  const int stayed = upd_has(w, "models/current.test.json", b1) && upd_has(w, "models/trial.json", "\"passed\":true");
   upd_forget();
   tf__now_override = (long long)time(NULL) + 1900; /* past the 30 minutes of b2's last good lease (44.6 item 5) */
   if (c) tf__store_update(c, 1); /* the update's work (the timer's thread) */
@@ -957,10 +957,10 @@ static void rv3_pass_releases(const TfJson *fx, const char *work) {
   m = c ? tf_client_model(c, NULL) : NULL;
   if (m) tf_model_close(m);
   tf__now_override = 0;
-  CHECK(c && stayed && leased && upd_has(w, "models/current.json", b2),
+  CHECK(c && stayed && leased && upd_has(w, "models/current.test.json", b2),
         "update: a passed trial with b2's lease gone: the open keeps b1 (%s), a window leases b2 again (%s, b1's lease back), the next open "
         "switches (%s)",
-        stayed ? "yes" : "no", leased ? "yes" : "no", upd_has(w, "models/current.json", b2) ? "yes" : "no");
+        stayed ? "yes" : "no", leased ? "yes" : "no", upd_has(w, "models/current.test.json", b2) ? "yes" : "no");
   if (c) tf_client_destroy(c);
   g_f.cfg = NULL;
 }
@@ -1229,7 +1229,7 @@ static void rv660_unleasable(const TfJson *fx, const char *work) {
   const int b1_asks = upd_leases(0), b2_asks = upd_leases(1);
   m = c ? tf_client_model(c, NULL) : NULL; /* the next open switches */
   if (m) tf_model_close(m);
-  const int current = upd_has(w, "models/current.json", b2);
+  const int current = upd_has(w, "models/current.test.json", b2);
   CHECK(refused && passed && b2_asks == 1 && !strcmp(held, b2) && current,
         "660664d: b1 cannot be leased (404 build_unknown: %s): a window anyway, b2 leased (%d request(s)) and passed (%s), nothing put back (the "
         "Core holds %s; %d b1 request(s)), the next open makes b2 current (%s)",
@@ -1282,7 +1282,7 @@ static void rv4_nokeep_restart(const TfJson *fx, const char *work) {
   m = c ? tf_client_model(c, NULL) : NULL;
   upd_hooks_off();
   if (m) tf_model_close(m);
-  const int hold = upd_exists(w, "models/trial_hold.json"), current = upd_has(w, "models/current.json", b2);
+  const int hold = upd_exists(w, "models/trial_hold.json"), current = upd_has(w, "models/current.test.json", b2);
   CHECK(c && !strcmp(held, b2) && !hold0 && !hold && current,
         "update: after a window with nothing kept, b2's lease in the Core (%s): the next start draws no hold (%s) and the open's trial "
         "makes b2 current (%s)", held[0] ? held : "none", hold ? "a hold" : "none", current ? "yes" : "no");
@@ -1916,7 +1916,7 @@ static void rv_update_fails(const TfJson *fx, const char *work) {
     const int pre = tf_client_prefetch(c, NULL);
     TfModel *m = tf_client_model(c, NULL);
     const int engine = rv_engine_error();
-    CHECK(!m && engine && pre == 0 && upd_has(w, "models/current.json", b1) && !upd_exists(w, "models/failed.json"),
+    CHECK(!m && engine && pre == 0 && upd_has(w, "models/current.test.json", b1) && !upd_exists(w, "models/failed.json"),
           "update: the update's lease %s: the prefetch has b1 (%s), b1 opens all the same (the stand-in's engine), b2 not failed", k[i].name,
           tf_error_name(pre));
     g_f.b2_fail = 0, g_f.b2_fail_body = NULL;
@@ -1935,7 +1935,7 @@ static void rv_no_lease_left(const TfJson *fx, const char *work) {
   g_f.fail_url = "https://", g_f.fail_status = 0; /* no network */
   TfModel *m = tf_client_model(c, NULL);
   const int engine = rv_engine_error(), code = tf_last_error_code();
-  CHECK(!m && engine && !upd_exists(w, "models/failed.json") && upd_has(w, "models/current.json", b1),
+  CHECK(!m && engine && !upd_exists(w, "models/failed.json") && upd_has(w, "models/current.test.json", b1),
         "update: offline, b1 opens with no network and b2 is not failed (%s)", tf_error_name(code));
   g_f.fail_url = NULL;
   g_f.cfg = NULL;
@@ -2102,6 +2102,256 @@ static void rv_owed(const TfJson *fx, const char *work) {
   tf_client_destroy(c);
 }
 
+/* ------------------------------------------------------------------ 4.1.1, section 50 (KEY_BUILDS_50.md): a key's own builds
+ *   tf40_tests key_builds <data> <work>   test/data/sdk_4.0.0/key_builds_50.json (the contract's vectors/key_builds_50.json at
+ *                                         b42ebe1, byte for byte): key_id, token and stored through tf_client.c's rules;
+ *                                         in_use and prune_keeps on storage folders of their own, through the store
+ *   in tf40_update: two keys on one storage folder (each opens only its own key's build in use, the other key's is never
+ *   leased or pruned, another key's etag is never sent), and a store from before 4.1.1 adopted by the key its token names */
+void tf_b64url(const uint8_t *in, size_t n, char *out);
+static const char *kb_opt(const TfJson *o, const char *k) { return tf_json_str(tf_json_get(o, k)); } /* NULL for null */
+static void kb_write(const char *dir, const char *rel, const char *text) {
+  char p[1300];
+  snprintf(p, sizeof p, "%s/%s", dir, rel);
+  tf_write_file(p, text, strlen(text));
+}
+static void kb_build(TfClient *c, const char *work, const char *b) {
+  char p[1300];
+  snprintf(p, sizeof p, "%s/models/%s", work, b);
+  tf_mkdirs(p);
+  snprintf(p, sizeof p, "%s/models/%s/manifest.json", work, b);
+  tf_write_file(p, "{}", 2);
+  tf__store_test_installed(c, b);
+}
+static void kb_record(const char *work, const char *name, const char *b) {
+  char rel[200], text[300];
+  snprintf(rel, sizeof rel, "models/%s", name);
+  snprintf(text, sizeof text, "{\"build\":\"%s\",\"version\":\"4.0.0\",\"repo\":\"Quran-Lab/tajweedformer-v4\",\"folder\":\"sdk/v4.0\",\"id\":\"v4.0\"}", b);
+  kb_write(work, rel, text);
+}
+/* a client.json as SDK 4.1.0 wrote it (no key), its token naming `owner` (k) */
+static void kb_old_state(const char *work, const char *owner) {
+  char claims[200], pl[400], text[900];
+  snprintf(claims, sizeof claims, "{\"v\":1,\"app\":\"windows:com.example.recite\",\"att\":false,\"exp\":1797000000,\"k\":\"%s\"}", owner);
+  tf_b64url((const uint8_t *)claims, strlen(claims), pl);
+  snprintf(text, sizeof text,
+           "{\"v\":1,\"bucket\":7,\"installed\":true,\"pending_new_install\":false,\"token\":\"qlt_v1.%s.%s\",\"token_exp\":0,"
+           "\"etag\":\"\\\"e0\\\"\",\"config_exp\":0,\"register_day\":\"\",\"config_pin\":\"\",\"refused\":\"\"}",
+           pl, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+  kb_write(work, "client.json", text);
+}
+static TfClient *kb_open(const char *work, const char *key_id) {
+  char key[80];
+  snprintf(key, sizeof key, "qlk_v1_%s_aaaaaaaaaaaaaaaaaaaaaa", key_id);
+  TfClientConfig o = tf__client_default_config();
+  o.key = key;
+  o.app_id = "com.example.recite";
+  o.storage_dir = work;
+  return tf__client_open(&o);
+}
+static int t_key_builds(const char *data, const char *work) {
+  TfJson *v = load_json(data, "key_builds_50.json");
+  if (!v) return 2;
+  const TfJson *cnt = tf_json_get(v, "counts");
+  int bad = 0, total = 0;
+  const TfJson *a = tf_json_get(v, "key_id");
+  for (int i = 0; a && i < a->n; ++i, ++total) {
+    const TfJson *k = &a->kids[i];
+    char id[48];
+    const int got = tf__key_id_of(S(k, "key"), id);
+    const char *want = kb_opt(k, "key_id");
+    if (want ? !(got && !strcmp(id, want)) : got) bad++, fprintf(stderr, "key_id: %s: got %s\n", S(k, "name"), got ? id : "none");
+  }
+  const int n_key = a ? a->n : 0;
+  a = tf_json_get(v, "token");
+  for (int i = 0; a && i < a->n; ++i, ++total) {
+    const TfJson *k = &a->kids[i];
+    const int use = tf__token_use(S(k, "key_id"), S(k, "token"));
+    if (use != (int)tf_json_get(k, "use")->boolean) bad++, fprintf(stderr, "token: %s: got use %d\n", S(k, "name"), use);
+  }
+  const int n_tok = a ? a->n : 0;
+  a = tf_json_get(v, "stored");
+  for (int i = 0; a && i < a->n; ++i, ++total) {
+    const TfJson *k = &a->kids[i];
+    char owner[48];
+    tf__state_owner(S(k, "key_id"), kb_opt(k, "stored_key"), kb_opt(k, "token_key"), owner);
+    const int use = !strcmp(owner, S(k, "key_id"));
+    if (strcmp(owner, S(k, "owner")) || use != (int)tf_json_get(k, "use")->boolean) bad++, fprintf(stderr, "stored: %s: got owner %s\n", S(k, "name"), owner);
+  }
+  const int n_st = a ? a->n : 0;
+  /* in_use: the records, a record from before 4.1.1 (and its client.json), then this key's build in use from the store */
+  a = tf_json_get(v, "in_use");
+  for (int i = 0; a && i < a->n; ++i, ++total) {
+    const TfJson *k = &a->kids[i], *recs = tf_json_get(k, "records"), *leg = tf_json_get(k, "legacy");
+    char w[1100], name[1200];
+    snprintf(w, sizeof w, "%s/in_use_%d", work, i);
+    rmrf(w);
+    snprintf(name, sizeof name, "%s/models", w);
+    tf_mkdirs(name);
+    const int legacy = leg && leg->type == TJ_OBJ;
+    if (legacy) kb_old_state(w, S(leg, "owner"));
+    TfClient *c = kb_open(w, S(k, "key_id"));
+    if (!c) {
+      bad++;
+      continue;
+    }
+    int own = 0;
+    for (int r = 0; recs && r < recs->n; ++r) {
+      kb_build(c, w, S(&recs->kids[r], "build"));
+      snprintf(name, sizeof name, "current.%s.json", S(&recs->kids[r], "key"));
+      kb_record(w, name, S(&recs->kids[r], "build"));
+      own |= !strcmp(S(&recs->kids[r], "key"), S(k, "key_id"));
+    }
+    if (legacy) {
+      kb_build(c, w, S(leg, "build"));
+      kb_record(w, "current.json", S(leg, "build"));
+    }
+    char ver[24], got[41] = "";
+    const int have = tf__store_current(c, ver, got);
+    const char *cfg = kb_opt(k, "config"), *want = kb_opt(k, "in_use");
+    const int adopted = legacy && !own && have && !strcmp(got, S(leg, "build"));
+    /* the store's own choice in tf__store_fetch: the build in use opens (an update when the config names another), else
+     * the config's build is a first install */
+    const char *open = have ? (!cfg || !strcmp(cfg, got) ? "in_use" : "in_use_update") : cfg ? "first_install" : "needs_connection";
+    char rec[200];
+    snprintf(rec, sizeof rec, "models/current.%s.json", S(k, "key_id"));
+    const int ok = (want ? have && !strcmp(got, want) : !have) && adopted == (int)tf_json_get(k, "adopted")->boolean && !strcmp(open, S(k, "open")) &&
+                   !upd_exists(w, "models/current.json") && (!adopted || upd_has(w, rec, got));
+    if (!ok) bad++, fprintf(stderr, "in_use: %s: got %s adopted %d open %s\n", S(k, "name"), have ? got : "none", adopted, open);
+    tf__client_close(c);
+    rmrf(w);
+  }
+  const int n_iu = a ? a->n : 0;
+  /* prune_keeps: four builds on disk, the records, a record from before 4.1.1; what the prune leaves */
+  a = tf_json_get(v, "prune_keeps");
+  static const char *const kAll[4] = {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccc",
+                                      "dddddddddddddddddddddddddddddddddddddddd"};
+  for (int i = 0; a && i < a->n; ++i, ++total) {
+    const TfJson *k = &a->kids[i], *recs = tf_json_get(k, "records"), *kept = tf_json_get(k, "kept");
+    char w[1100], name[1200];
+    snprintf(w, sizeof w, "%s/prune_%d", work, i);
+    rmrf(w);
+    snprintf(name, sizeof name, "%s/models", w);
+    tf_mkdirs(name);
+    TfClient *c = kb_open(w, "kb-tester");
+    if (!c) {
+      bad++;
+      continue;
+    }
+    for (int b = 0; b < 4; ++b) kb_build(c, w, kAll[b]);
+    for (int r = 0; recs && r < recs->n; ++r) {
+      snprintf(name, sizeof name, "current.%s.json", S(&recs->kids[r], "key"));
+      kb_record(w, name, S(&recs->kids[r], "build"));
+    }
+    if (kb_opt(k, "legacy")) kb_record(w, "current.json", kb_opt(k, "legacy"));
+    tf__store_prune(c, kb_opt(k, "keep"));
+    int ok = 1;
+    for (int b = 0; b < 4; ++b) {
+      int want = 0;
+      for (int x = 0; kept && x < kept->n; ++x) want |= !strcmp(tf_json_str(&kept->kids[x]) ? tf_json_str(&kept->kids[x]) : "", kAll[b]);
+      snprintf(name, sizeof name, "models/%s/manifest.json", kAll[b]);
+      if (upd_exists(w, name) != want) ok = 0;
+    }
+    if (!ok) bad++, fprintf(stderr, "prune_keeps: %s: the folders left differ\n", S(k, "name"));
+    tf__client_close(c);
+    rmrf(w);
+  }
+  const int n_pk = a ? a->n : 0;
+  CHECK(!bad && n_key == N(cnt, "key_id") && n_tok == N(cnt, "token") && n_st == N(cnt, "stored") && n_iu == N(cnt, "in_use") && n_pk == N(cnt, "prune_keeps") &&
+            total == 48,
+        "50.5: %d of %d cases through C (key_id %d, token %d, stored %d, in_use %d, prune_keeps %d), %d differ", total - bad, total, n_key, n_tok, n_st, n_iu,
+        n_pk, bad);
+  tf_json_free(v);
+  return done("key_builds");
+}
+
+/* section 50 on the stand-in: two keys on one storage folder, one after the other */
+static TfClient *kb_flow_client(const char *work, const char *key) {
+  TfClientOptions o;
+  memset(&o, 0, sizeof o);
+  o.key = key;
+  o.app_id = "com.example.recite";
+  o.storage = work;
+  TfClient *c = tf__client_create_with_key(&o, S(g_f.fx, "signer_hex"));
+  if (!c) fprintf(stderr, "client: %s\n", tf_last_error());
+  return c;
+}
+static void upd_two_keys(const TfJson *fx, const char *work) {
+  const char *b1 = S(fx, "build"), *b2 = S(fx, "b2_build");
+  static const char kDev[] = "qlk_v1_dev-key_aaaaaaaaaaaaaaaaaaaaaa", kTest[] = "qlk_v1_test_aaaaaaaaaaaaaaaaaaaaaa";
+  char w[1100], m1[200], m2[200];
+  snprintf(w, sizeof w, "%s/k50", work);
+  snprintf(m1, sizeof m1, "models/%s/manifest.json", b1);
+  snprintf(m2, sizeof m2, "models/%s/manifest.json", b2);
+  fake_reset(LEASE_OK);
+  g_f.cfg = NULL;
+  TfClient *c = flow_client(w);
+  const int r1 = c ? tf_client_prefetch(c, NULL) : -1;
+  if (c) tf_client_destroy(c);
+  CHECK(r1 == 0 && upd_has(w, "models/current.test.json", b1) && !upd_exists(w, "models/current.json") && upd_has(w, "client.json", "\"key\":\"test\""),
+        "section 50: key test installs b1 into its own record (current.test.json); client.json names the key");
+  /* the development key's config names b2 (beta): it has no build in use of its own, so b2 is a first install; b1, the
+   * other key's build in use, is never its build in use, never leased by it, and stays */
+  g_f.cfg = "b2_config";
+  upd_forget();
+  const int inm0 = g_f.config_inm;
+  c = kb_flow_client(w, kDev);
+  const int r2 = c ? tf_client_prefetch(c, NULL) : -1;
+  CHECK(r2 == 0 && upd_has(w, "models/current.dev-key.json", b2) && upd_has(w, "models/current.test.json", b1) && upd_exists(w, m1) && upd_exists(w, m2) &&
+            !upd_leases(0) && upd_leases(1) == 1 && !upd_exists(w, "models/trial.json") && g_f.config_inm == inm0 && upd_has(w, "client.json", "\"key\":\"dev-key\""),
+        "section 50: key dev-key (config b2) installs b2 as a first install into its own record, never leases b1 (b1 %d, b2 %d), sends no etag of "
+        "key test (%d), b1 stays",
+        upd_leases(0), upd_leases(1), g_f.config_inm - inm0);
+  TfModel *m = c ? tf_client_model(c, NULL) : NULL;
+  CHECK(!m && !upd_leases(0) && upd_has(w, "models/current.dev-key.json", b2), "section 50: key dev-key's open never asks for b1 (the stand-in's engine opens neither)");
+  if (m) tf_model_close(m);
+  if (c) tf_client_destroy(c);
+  /* key test again (config b1): its own b1; b2, dev-key's build in use, neither leased nor pruned */
+  g_f.cfg = NULL;
+  upd_forget();
+  c = kb_flow_client(w, kTest);
+  const int r3 = c ? tf_client_prefetch(c, NULL) : -1;
+  m = c ? tf_client_model(c, NULL) : NULL;
+  CHECK(r3 == 0 && !m && rv_engine_error() && !upd_leases(1) && upd_has(w, "models/current.test.json", b1) && upd_has(w, "models/current.dev-key.json", b2) &&
+            upd_has(w, "client.json", "\"key\":\"test\""),
+        "section 50: key test again opens its own b1 (to the stand-in's engine), never asks for b2");
+  if (m) tf_model_close(m);
+  if (c) tf__store_prune(c, b1);
+  CHECK(upd_exists(w, m1) && upd_exists(w, m2), "section 50 (50.2 item 4): a prune keeps the other key's build in use");
+  if (c) tf_client_destroy(c);
+
+  /* a store from before 4.1.1: current.json (no key), client.json with no key, its token naming key test: key test's */
+  snprintf(w, sizeof w, "%s/k50old", work);
+  fake_reset(LEASE_OK);
+  c = flow_client(w);
+  if (c && !tf_client_prefetch(c, NULL)) tf_client_destroy(c);
+  else if (c) tf_client_destroy(c);
+  char from[1300], to[1300];
+  snprintf(from, sizeof from, "%s/models/current.test.json", w);
+  snprintf(to, sizeof to, "%s/models/current.json", w);
+  rename(from, to);
+  kb_old_state(w, "test");
+  c = kb_flow_client(w, kTest);
+  char ver[24], got[41] = "";
+  const int adopted = c && tf__store_current(c, ver, got) && !strcmp(got, b1);
+  CHECK(adopted && !upd_exists(w, "models/current.json") && upd_has(w, "models/current.test.json", b1),
+        "section 50 (50.2 item 3): a record from before 4.1.1 is adopted by the key its stored token names (key test)");
+  if (c) tf_client_destroy(c);
+  /* the same store with a token of key dev-key: the record is dev-key's; key test installs its own b1 (the files there) */
+  rename(from, to);
+  kb_old_state(w, "dev-key");
+  upd_forget();
+  c = kb_flow_client(w, kTest);
+  const int r4 = c ? tf_client_prefetch(c, NULL) : -1;
+  /* (a first install fetches the CDN forms again: the folder holds the device forms; the Core's held lease of b1 serves it) */
+  CHECK(r4 == 0 && upd_has(w, "models/current.dev-key.json", b1) && upd_has(w, "models/current.test.json", b1) && !upd_exists(w, "models/current.json"),
+        "section 50: a record from before 4.1.1 whose token names another key is that key's; key test has no build in use and installs b1 as a first "
+        "install (lease requests %d, files asked %d)",
+        upd_leases(0), g_f.files);
+  if (c) tf_client_destroy(c);
+  g_f.cfg = NULL;
+}
+
 static int t_update(const char *nowait, const char *work) {
   TfJson *fx = flow_setup(nowait);
   if (!fx) return 2;
@@ -2143,6 +2393,7 @@ static int t_update(const char *nowait, const char *work) {
   rv3_remove_vs_update(fx, work);
   rv660_unleasable(fx, work);
   rv4_nokeep_restart(fx, work);
+  upd_two_keys(fx, work); /* 4.1.1, section 50 */
   rv4_release_floor(fx, work);
   rv4_token_lock(fx, work);
   rv4_open_bound(fx, work);
