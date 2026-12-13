@@ -732,6 +732,7 @@ typedef struct {
   int files_host, files_base;          /* the files read from the model host's URL / from the lease's base */
   int files_at_lease;                  /* LEASE_HOST_BASE: the files asked for when the lease answer went out */
   const char *cfg;                     /* the fixture's config to answer ("config" when NULL) */
+  int config_inm;                      /* section 50: config requests that sent an If-None-Match */
   char last_install_key[200];
   /* the error reports' tests (tf40_errors_tests.inc): a request whose URL holds fail_url is answered fail_status with
    * fail_body (fail_status 0: no answer at all); corrupt changes a byte of every model file served; the error reports
@@ -1030,6 +1031,7 @@ static int fake(const TfHttpRequest *q, TfHttpResponse *r, void *user) {
       }
     } else if (!strncmp(path, "/v1/config", 10)) {
       g_f.configs++;
+      g_f.config_inm += has_header(q, "if-none-match:");
       snprintf(g_f.last_config, sizeof g_f.last_config, "%s", path);
       char kb[64], ks[64];
       snprintf(kb, sizeof kb, "%s_body", g_f.cfg ? g_f.cfg : "config");
@@ -3654,6 +3656,7 @@ int main(int argc, char **argv) {
   if (!strcmp(t, "continuity") && argc >= 5) return t_continuity(argv[2], argv[3], argv[4]);
   if (!strcmp(t, "update")) return t_update(argv[2], argv[3]);
   if (!strcmp(t, "update_outcomes")) return t_update_outcomes(argv[2]);
+  if (!strcmp(t, "key_builds")) return t_key_builds(argv[2], argv[3]);
   if (!strcmp(t, "per_ayah")) return t_per_ayah(argv[2], argv[3]);
   if (!strcmp(t, "reference") && argc >= 5) return t_reference(argv[2], argv[3], argv[4]);
   if (!strcmp(t, "reference_pack") && argc >= 6) return t_reference_pack(argv[2], argv[3], argv[4], argv[5]);

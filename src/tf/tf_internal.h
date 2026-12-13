@@ -1303,6 +1303,14 @@ const char *tf__client_ram_tier(void);
 void tf__client_rep_wake(TfClient *c);
 int tf__client_os_major(void);
 const char *tf__client_dir(const TfClient *c);
+/* 4.1.1, section 50 (KEY_BUILDS_50.md): a key's own state. The key's tag (its id, or "_" and 16 hex of SHA-256 of a string
+ * not of the form), the key a current-build record from before 4.1.1 belongs to, and the rules of 50.1 and 50.2 items 1, 2 */
+const char *tf__client_key_tag(const TfClient *c);
+const char *tf__client_legacy_owner(const TfClient *c);
+int tf__key_id_of(const char *key, char out[48]);
+int tf__token_key(const char *token, char out[48]);
+int tf__token_use(const char *own, const char *token);
+void tf__state_owner(const char *own, const char *stored_key, const char *token_key, char out[48]);
 const TfClientConfig *tf__client_options(const TfClient *c);
 void tf__client_log(TfClient *c, int level, const char *message);
 /* the config's inference.context when it names a context (any string; the Model checks it), else NULL; the text
@@ -1622,6 +1630,7 @@ int tf__resume_bucket(long long ms);                    /* 38.8: resume_ms's buc
 char *tf__store_json(TfClient *c, long long *models, long long *sharing); /* caller frees */
 int tf__store_remove(TfClient *c);
 int tf__store_current(TfClient *c, char version[24], char build[41]);
+int tf__store_test_installed(TfClient *c, const char *build); /* tests only: <build>.install, installed */
 
 /* ---- sharing (tf_sharing.c, tf_share.c) ---- */
 typedef struct TfShareSession TfShareSession;

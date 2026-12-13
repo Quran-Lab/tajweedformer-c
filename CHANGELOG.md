@@ -1,5 +1,26 @@
 # Changelog
 
+## 4.1.1
+
+The engine keeps pace on a busy machine, and each developer key opens only its own builds. No change is needed in an
+app.
+
+- **Changed: the Core is 4.1.1-c4** (`core/CORE_RELEASE`), the Core Android 4.1.2 and Apple 4.1.1 ship. Up to 4.1.0
+  every step of a chunk waited for the slowest of the engine's threads to get a CPU core, and a chunk has hundreds of
+  steps, so on a busy machine (other programs at work, a shared server) a chunk could take seconds where it needs
+  milliseconds. Now a step ends as soon as its work is done, and when threads keep coming late the engine works with
+  fewer of them until the machine is calm again. The output is the same bit for bit. `core/qlcore.h` is unchanged;
+  the Core's archives for 4.1.1 are in `https://cdn.quranlab.ai/sdk/native/4.1.1/`.
+- **Fixed: a key opens only its own builds.** An app's release build (production key) and its debug build
+  (development key) share one storage folder by default, because the folder is per app. Until now that folder held
+  one app token, one stored config and one build in use for both keys. So a release build could send the development
+  key's token, follow the development key's config, or open a build that only the development key's config had named
+  (for example a beta build while the production key is on stable). Now each key keeps its own token, config,
+  registration day, remembered refusal and build in use (`models/current.<key id>.json`). A key opens only a build its
+  own config names, or named as its build in use. Neither key's build is removed while the other uses it; the first
+  time the second key uses a build the first one installed, it installs it again. State left by 4.1.0 belongs to the
+  key its stored token names. Nothing changes for an app with one key.
+
 ## 4.1.0
 
 - **Changed: an update never stops a working model.** When Quran Lab names a newer build, the SDK downloads it in the
