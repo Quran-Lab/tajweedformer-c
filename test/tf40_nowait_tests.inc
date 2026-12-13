@@ -83,7 +83,7 @@ static int nw_installed(const char *work, const char *build, const char *context
 static int nw_trial_nomem(int stage) { return stage == TF_TRIAL_OPEN ? QLC_E_NOMEM : 0; }
 static int nw_current(const char *work, const char *build) {
   char p[1200];
-  snprintf(p, sizeof p, "%s/models/current.json", work);
+  snprintf(p, sizeof p, "%s/models/current.test.json", work); /* section 50: the key test's record */
   char *t = NULL;
   size_t n = 0;
   const int ok = !tf_read_file(p, &t, &n) && t && strstr(t, build);

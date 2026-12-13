@@ -2,8 +2,12 @@
  * fetching it (resumable), and what is on disk when there is no network.
  *
  *   <storage>/models/<build>/        one folder per build (the build id: 40 hex), as the downloader fills it
- *   <storage>/models/current.json    the build in use: {"build","version","repo","folder","id"}. A first install's build
- *                                    once fetched completely; from 4.1.0 a new build's only once its trial passed
+ *   <storage>/models/current.<key tag>.json  4.1.1 (section 50): the build in use of one key, {"build","version","repo",
+ *                                    "folder","id"}. A first install's build once fetched completely; from 4.1.0 a new
+ *                                    build's only once its trial passed. One per key: a storage folder may serve two keys
+ *                                    (a debug build's development key and a release build's production key), and a Client
+ *                                    opens only its own key's. models/current.json, written before 4.1.1, is moved at the
+ *                                    first read to the record of the key that owned the stored state (tf_client.c)
  *   <storage>/models/failed.json     4.1.0: the failed-build record (UPDATE_41.md 44.4): not fetched or tried again while
  *                                    the config names it
  *   <storage>/models/trial.json      4.1.0: the trial's sentinel, the build's deaths with it set, a trial that passed
@@ -47,6 +51,33 @@ typedef struct {
 } Pick;
 
 static char *models_dir(TfClient *c) { return tf_path_join(tf__client_dir(c), "models"); }
+
+/* 4.1.1, section 50.2 item 3: this key's current-build record. A record from before 4.1.1 (current.json, naming no key) is
+ * the record of the key that owned the stored state (tf__client_legacy_owner): it becomes that key's at the first read, by
+ * whichever key reads first (a later read moves nothing: that key's own record is there, and the old one goes) */
+static void cur_name(const char *tag, char out[80]) { snprintf(out, 80, "current.%s.json", tag); }
+static char *cur_path(TfClient *c) {
+  char *dir = models_dir(c), name[80];
+  if (!dir) return NULL;
+  char *legacy = tf_path_join(dir, "current.json");
+  if (legacy && tf_file_exists(legacy)) {
+    cur_name(tf__client_legacy_owner(c), name);
+    char *to = tf_path_join(dir, name);
+    if (to && tf_file_exists(to)) remove(legacy);
+    else if (to) rename(legacy, to);
+    free(to);
+  }
+  free(legacy);
+  cur_name(tf__client_key_tag(c), name);
+  char *p = tf_path_join(dir, name);
+  free(dir);
+  return p;
+}
+/* section 50.2 item 4: whether a name in models/ is a key's current-build record (or one from before 4.1.1) */
+static int is_cur_record(const char *n) {
+  const size_t ln = strlen(n);
+  return !strcmp(n, "current.json") || (ln > 13 && !strncmp(n, "current.", 8) && !strcmp(n + ln - 5, ".json"));
+}
 
 static int is_build(const char *s) {
   if (!s || strlen(s) != 40) return 0;
@@ -93,7 +124,7 @@ static int pick_from_config(TfClient *c, Pick *p) {
 /* the build last fetched completely (current.json), when its folder still holds a manifest */
 static int pick_from_disk(TfClient *c, Pick *p) {
   memset(p, 0, sizeof *p);
-  char *dir = models_dir(c), *cur = dir ? tf_path_join(dir, "current.json") : NULL, *text = NULL;
+  char *dir = models_dir(c), *cur = dir ? cur_path(c) : NULL, *text = NULL;
   size_t n = 0;
   TfJson *j = cur && !tf_read_file(cur, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
   free(text);
@@ -120,7 +151,7 @@ static int pick_from_disk(TfClient *c, Pick *p) {
 /* 24.1 storage evicted: current.json names an installed build whose folder lost its manifest (the system or a cleaner
  * removed the files); it is downloaded again. Reported as a silent failure. */
 static void check_evicted(TfClient *c) {
-  char *dir = models_dir(c), *cur = dir ? tf_path_join(dir, "current.json") : NULL, *text = NULL;
+  char *dir = models_dir(c), *cur = dir ? cur_path(c) : NULL, *text = NULL;
   size_t n = 0;
   TfJson *j = cur && !tf_read_file(cur, &text, &n) ? tf_json_parse(text, n, NULL) : NULL;
   const char *build = tf_json_str(tf_json_get(j, "build"));
@@ -164,7 +195,7 @@ static int write_current(TfClient *c, const Pick *p) {
   tf_buf_puts(&b, ",\"id\":");
   tf_buf_json_str(&b, p->id);
   tf_buf_puts(&b, "}");
-  char *dir = models_dir(c), *cur = dir ? tf_path_join(dir, "current.json") : NULL, *back = NULL;
+  char *dir = models_dir(c), *cur = dir ? cur_path(c) : NULL, *back = NULL;
   size_t bn = 0;
   /* tests: tf__store_current_cut_test, as a process killed between the temporary file and the rename */
   const int ok = cur && b.p && !b.oom && !tf__store_current_cut_test && !tf_write_file_sync(cur, b.p, b.n) && !tf_read_file(cur, &back, &bn) &&
@@ -596,10 +627,9 @@ int tf__store_fetch(TfClient *c, const TfFetch *f, char *out_dir, size_t n, TfMo
     if (st < 0) return rec_failed();
     if (st == REC_NONE) {
       rec_discard(c, disk.build);
-      char *md = models_dir(c), *cur = md ? tf_path_join(md, "current.json") : NULL;
+      char *cur = cur_path(c);
       if (cur) remove(cur);
       free(cur);
-      free(md);
     }
     if (st != REC_INSTALLED) have_disk = 0;
   }
@@ -1620,9 +1650,26 @@ void tf__store_prune(TfClient *c, const char *keep) {
   Pick in_use;
   char cur[41] = "";
   if (!pick_from_disk(c, &in_use)) snprintf(cur, sizeof cur, "%s", in_use.build);
+  /* 4.1.1 (section 50.2 item 4): and every other key's build in use, and a record's from before 4.1.1 */
+  char others[16][41];
+  int no = 0;
+  for (int i = 0; i < n && no < 16; ++i) {
+    if (!is_cur_record(names[i])) continue;
+    char *rp = tf_path_join(dir, names[i]), *text = NULL;
+    size_t tn = 0;
+    TfJson *j = rp && !tf_read_file(rp, &text, &tn) ? tf_json_parse(text, tn, NULL) : NULL;
+    const char *bb = tf_json_str(tf_json_get(j, "build"));
+    if (is_build(bb)) snprintf(others[no++], 41, "%s", bb);
+    tf_json_free(j);
+    free(text);
+    free(rp);
+  }
   for (int i = 0; i < n; ++i) {
     if (owed[0] && !strncmp(names[i], owed, 40)) continue;
     if (cur[0] && !strncmp(names[i], cur, 40)) continue;
+    int other = 0;
+    for (int k = 0; k < no && !other; ++k) other = !strncmp(names[i], others[k], 40);
+    if (other) continue;
     /* a record whose build is not kept goes with it (<build>.install, <build>.owed) */
     const size_t ln = strlen(names[i]);
     if (((ln == 48 && !strcmp(names[i] + 40, ".install")) || (ln >= 45 && names[i][40] == '.' && !strcmp(names[i] + ln - 5, ".owed"))) &&
@@ -1990,6 +2037,9 @@ int tf__store_remove(TfClient *c) {
   if (!rc) tf__pm_leases_drop(tf__pm_if_made(c)); /* 4.1.0: no lease of a removed build is kept */
   return rc ? tf__fail(TF_ERR_STORAGE_FAILED, "the model files cannot be removed (close the Model first)") : 0;
 }
+
+/* tests (section 50 vectors): the install record of a build, as a whole download writes it */
+int tf__store_test_installed(TfClient *c, const char *build) { return rec_write(c, build, "installed"); }
 
 /* the build on disk, for the diagnosis: version and build copied out, 1 when there is one */
 int tf__store_current(TfClient *c, char version[24], char build[41]) {

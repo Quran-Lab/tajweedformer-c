@@ -205,6 +205,10 @@ set_tests_properties(tf40_per_ayah PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 
 # is the contract's vectors/update_outcomes_44.json at bee56c8, byte for byte: 71 cases)
 add_test(NAME tf40_update_outcomes COMMAND tf40_tests update_outcomes "${TF_DATA}/sdk_4.0.0" -)
 set_tests_properties(tf40_update_outcomes PROPERTIES TIMEOUT 60)
+# 4.1.1, KEY_BUILDS_50.md 50.5: a key's own builds (test/data/sdk_4.0.0/key_builds_50.json is the contract's
+# vectors/key_builds_50.json at b42ebe1, byte for byte: key_id, token, stored, in_use and prune_keeps, 48 cases)
+add_test(NAME tf41_key_builds COMMAND tf40_tests key_builds "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf41_key_builds")
+set_tests_properties(tf41_key_builds PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
 add_test(NAME tf40_api COMMAND tf40_tests api "${TF_DATA}/sdk_4.0.0" "${TF_WORK}/tf40_api")
 add_test(NAME tf40_api_net COMMAND tf40_tests api_net - "${TF_WORK}/tf40_api_net")
 set_tests_properties(tf40_api tf40_api_net PROPERTIES FIXTURES_REQUIRED tf_work TIMEOUT 120)
@@ -359,7 +363,7 @@ if(TF_CONTRACT)
   endif()
 endif()
 # Production pins (integration): TF_CORE_PRODUCTION names the folder of the Core release this SDK ships with
-# (core/CORE_RELEASE: 4.1.0-c4, its shipped files' SHA-256). Every test above runs on the TEST release in QLCORE_DIR (the
+# (core/CORE_RELEASE: 4.1.1-c4, its shipped files' SHA-256). Every test above runs on the TEST release in QLCORE_DIR (the
 # contract's public test root); these check the real one: its SHA-256, its version, that it exports every function of
 # core/qlcore.h, and that it refuses a missing Core. Run on a release machine: the production Core is never copied to
 # the CI runner.
